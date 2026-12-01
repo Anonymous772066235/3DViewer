@@ -644,6 +644,203 @@
         };
     }
 
+    /* 拓扑级合并：把多个同类 data 合成一个 data 对象。
+     * mesh 走 soup 路线：直接拼角点表，不保留各自的 uniqVerts/remap，
+     * 由 createLayer 的 analyzeMesh 统一焊接、重建全局索引（避免索引偏移错误）。
+     * points 按点序拼属性；scalars 同名同长度才合并。
+     * 返回 null 表示类型不一致或数据不完整。 */
+    function mergeData(list)
+    {
+        if (!list || list.length < 2) { return null; }
+        var kind = list[0].kind;
+        if (kind !== 'mesh' && kind !== 'points') { return null; }
+        for (var i = 1; i < list.length; i++)
+        {
+            if (list[i].kind !== kind) { return null; }
+        }
+
+        /* mesh 合并的关键：**不能跨层焊接**。
+         * 若把各层 soup 拼起来后交给 createLayer 的 analyzeMesh，
+         * 空间上重合/接近的顶点（两个物体贴合处）会被焊成一个 → 边界消失、粘连。
+         *
+         * 做法：每层取自己的 {顶点表, 面索引}，顶点表按偏移拼接成全局 uniqVerts，
+         * 面索引加偏移拼成 remap；直接产出这两个字段，createLayer 便跳过 analyzeMesh。
+         * 各层内部原有的焊接保留，层与层之间绝不合并顶点。 */
+        function tableOf(d)
+        {
+            if (d.uniqVerts && d.remap)
+            {
+                return { verts: d.uniqVerts, idx: d.remap };
+            }
+            if (d.indexed && d.indices && d.positions)
+            {
+                return { verts: d.positions, idx: d.indices };
+            }
+            /* 纯 soup：顶点表就是角点表，索引为恒等（不焊接） */
+            var n = Math.floor(d.positions.length / 3);
+            var eidx = new Uint32Array(n);
+            for (var e = 0; e < n; e++) { eidx[e] = e; }
+            return { verts: d.positions, idx: eidx };
+        }
+
+        var out = {
+            kind: kind,
+            format: kind === 'mesh' ? 'MESH' : 'POINTS',
+            merged: true
+        };
+
+        if (kind === 'mesh')
+        {
+            var tables = [];
+            var uvFloats = 0, idxCount = 0;
+            for (var p = 0; p < list.length; p++)
+            {
+                var d = list[p];
+                if (!d || !d.positions) { return null; }
+                var tb = tableOf(d);
+                tables.push(tb);
+                uvFloats += tb.verts.length;
+                idxCount += tb.idx.length;
+            }
+            var uv = new Float32Array(uvFloats);
+            var rm = new Uint32Array(idxCount);
+            var uoff = 0, ioff = 0, vbase = 0;
+            for (var q = 0; q < tables.length; q++)
+            {
+                uv.set(tables[q].verts, uoff);
+                var tq = tables[q].idx;
+                for (var ri = 0; ri < tq.length; ri++) { rm[ioff + ri] = tq[ri] + vbase; }
+                uoff += tables[q].verts.length;
+                ioff += tq.length;
+                vbase += tables[q].verts.length / 3;
+            }
+            out.uniqVerts = uv;
+            out.remap = rm;
+            out.vertCount = Math.floor(uv.length / 3);
+            out.count = Math.floor(rm.length / 3);
+            /* 不设 indexed/indices：uploadLayer 回退会用 buildIndexed(positions, false)
+             * 得到恒等索引配 soup，渲染与导出各自用自己的配套表，互不干扰。 */
+
+            /* positions 保留为 soup（STL 导出按 soup 读 positions） */
+            var pos2 = new Float32Array(rm.length * 3);
+            for (var pi = 0; pi < rm.length; pi++)
+            {
+                var s = rm[pi] * 3, t = pi * 3;
+                pos2[t] = uv[s]; pos2[t + 1] = uv[s + 1]; pos2[t + 2] = uv[s + 2];
+            }
+            out.positions = pos2;
+        }
+        else
+        {
+            var ptFloats = 0;
+            for (var pp = 0; pp < list.length; pp++)
+            {
+                if (!list[pp] || !list[pp].positions) { return null; }
+                ptFloats += list[pp].positions.length;
+            }
+            var posP = new Float32Array(ptFloats);
+            var poff = 0;
+            for (var pq = 0; pq < list.length; pq++)
+            {
+                posP.set(list[pq].positions, poff);
+                poff += list[pq].positions.length;
+            }
+            out.positions = posP;
+            out.count = Math.floor(posP.length / 3);
+        }
+
+        /* 按点序拼接的属性数组（长度必须与 positions/3 对应的顶点数一致时才拼） */
+        function concatAttr(name, stride)
+        {
+            var srcs = [];
+            var need = 0;
+            for (var a = 0; a < list.length; a++)
+            {
+                var arr = list[a][name];
+                if (!arr) { return; }
+                srcs.push(arr);
+                need += arr.length;
+            }
+            var tgt = new Float32Array(need);
+            var o = 0;
+            for (var b = 0; b < srcs.length; b++) { tgt.set(srcs[b], o); o += srcs[b].length; }
+            out[name] = tgt;
+        }
+        /* mesh 的属性数组按各层自己的顶点表组织，而合并后的 positions 是 soup
+         * （角点表），长度口径不同——强行拼会越界。丢弃这些属性，由渲染层用默认值；
+         * 几何拓扑本身完整，配准/导出不受影响。点云按点序组织，可安全拼接。 */
+        if (kind === 'points')
+        {
+            concatAttr('normals', 3);
+            concatAttr('colors', 3);
+        }
+
+        /* tags：按点序（长度 = 顶点数），仅点云 */
+        var tagsOk = kind === 'points' && list.every(function (d)
+            { return !!d.tags && d.tags.length === d.count; });
+        if (tagsOk)
+        {
+            var tg = new (list[0].tags.constructor)(list.reduce(function (s, d) { return s + d.tags.length; }, 0));
+            var to = 0;
+            for (var t = 0; t < list.length; t++) { tg.set(list[t].tags, to); to += list[t].tags.length; }
+            out.tags = tg;
+        }
+
+        /* scalars：仅当所有层都含同名标量才合并 */
+        var firstSc = kind === 'points' ? list[0].scalars : null;
+        if (firstSc && firstSc.length)
+        {
+            var okSc = true;
+            for (var s0 = 1; s0 < list.length; s0++)
+            {
+                var ss = list[s0].scalars;
+                if (!ss || ss.length !== firstSc.length) { okSc = false; break; }
+                for (var si = 0; si < firstSc.length; si++)
+                {
+                    if (!ss[si] || ss[si].name !== firstSc[si].name) { okSc = false; break; }
+                }
+                if (!okSc) { break; }
+            }
+            if (okSc)
+            {
+                out.scalars = firstSc.map(function (sc, si)
+                {
+                    var vals = [];
+                    var mn = Infinity, mx = -Infinity;
+                    for (var k = 0; k < list.length; k++)
+                    {
+                        var v = list[k].scalars[si].values;
+                        for (var vi = 0; vi < v.length; vi++)
+                        {
+                            vals.push(v[vi]);
+                            if (v[vi] < mn) { mn = v[vi]; }
+                            if (v[vi] > mx) { mx = v[vi]; }
+                        }
+                    }
+                    return { name: sc.name, values: vals, min: mn, max: mx };
+                });
+            }
+        }
+
+        /* bbox 合并 */
+        var bb = list[0].bbox;
+        if (bb && bb.min && bb.max)
+        {
+            out.bbox = { min: bb.min.slice(), max: bb.max.slice() };
+            for (var bi = 1; bi < list.length; bi++)
+            {
+                var b2 = list[bi].bbox;
+                if (!b2) { continue; }
+                for (var c = 0; c < 3; c++)
+                {
+                    if (b2.min[c] < out.bbox.min[c]) { out.bbox.min[c] = b2.min[c]; }
+                    if (b2.max[c] > out.bbox.max[c]) { out.bbox.max[c] = b2.max[c]; }
+                }
+            }
+        }
+        return out;
+    }
+
     function hasPreview()
     {
         return !!(preview && preview.seg && preview.seg.positions.length);
@@ -1313,6 +1510,50 @@ function pickCandidates(layer, eye, dir, tri)
         return { x: px / dpr, y: py / dpr, depth: zc };
     };
 
+    /* 宽松拾取图层：把每个可见图层的 bbox 8 角点投影到屏幕，
+     * 点击落在其包围矩形内就算命中；多个命中时取投影面积最小（最贴近点击处）的。
+     * 仅用于"点数据切换选中层"的兜底，不返回精确交点。 */
+    App.prototype.pickLayerLoose = function (clientX, clientY)
+    {
+        var vi = this.viewIndexAt ? this.viewIndexAt(clientX, clientY) : 0;
+        var best = null, bestArea = Infinity;
+        for (var i = 0; i < this.layers.length; i++)
+        {
+            var L = this.layers[i];
+            if (!L.visible || !L.gpu) { continue; }
+            var v = this.views && this.views[vi];
+            if (v && v.slots && !(this.settings && this.settings.singleView) &&
+                !v.slots[L.slot] && L.slot !== 'S') { continue; }
+            var bb = L.data && L.data.bbox;
+            if (!bb || !bb.min || !bb.max) { continue; }
+            var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+            var ok = false;
+            for (var c = 0; c < 8; c++)
+            {
+                var p = [
+                    (c & 1) ? bb.max[0] : bb.min[0],
+                    (c & 2) ? bb.max[1] : bb.min[1],
+                    (c & 4) ? bb.max[2] : bb.min[2]
+                ];
+                var s = this.worldToScreen(p, vi);
+                if (!s) { continue; }
+                ok = true;
+                if (s.x < minX) { minX = s.x; }
+                if (s.x > maxX) { maxX = s.x; }
+                if (s.y < minY) { minY = s.y; }
+                if (s.y > maxY) { maxY = s.y; }
+            }
+            if (!ok) { continue; }
+            /* 留一点容差，避免点在边缘时选不中 */
+            var pad = 4;
+            if (clientX < minX - pad || clientX > maxX + pad ||
+                clientY < minY - pad || clientY > maxY + pad) { continue; }
+            var area = (maxX - minX) * (maxY - minY);
+            if (area < bestArea) { bestArea = area; best = L; }
+        }
+        return best;
+    };
+
     App.prototype.rayFromScreen = function (clientX, clientY)
     {
         var V = global.MV.math.Vec3;
@@ -1883,6 +2124,7 @@ function pickCandidates(layer, eye, dir, tri)
     global.MV.algo.currentMode = currentMode;
     global.MV.algo.toggleMode = toggleMode;
     global.MV.algo.applySplit = applySplit;
+    global.MV.algo.mergeData = mergeData;
     global.MV.algo.cancelEdit = cancelEdit;
     global.MV.algo.onKey = onKey;
     global.MV.algo.demoIfRequested = demoIfRequested;

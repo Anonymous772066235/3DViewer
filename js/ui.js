@@ -857,6 +857,15 @@
             if (row) { beginRename(row, layer); }
         });
 
+        var selCount = app.getSelectedLayers ? app.getSelectedLayers().length : 0;
+        if (selCount >= 2)
+        {
+            ctxItem(menu, '合并选中的 ' + selCount + ' 个图层', function ()
+            {
+                app.mergeSelectedLayers();
+            });
+        }
+
         var ctxSep0 = document.createElement('div');
         ctxSep0.className = 'ctx-sep';
         menu.appendChild(ctxSep0);
@@ -1016,7 +1025,8 @@
         }
 
         // 结构没变就不重建（配合 refreshUI，避免一次操作反复整树重建）
-        var sig = String(app.selectedId) + '|' + String(app.vertexPreviewId) +
+        var selIds = app.selectedIds ? Array.from(app.selectedIds).sort().join(',') : '';
+        var sig = String(app.selectedId) + '|' + selIds + '|' + String(app.vertexPreviewId) +
                   '|' + (collapsed.A ? 1 : 0) + (collapsed.B ? 1 : 0) + (collapsed.S ? 1 : 0);
         for (var si = 0; si < app.layers.length; si++)
         {
@@ -1065,6 +1075,7 @@
                 groupChk.checked = allVisible;
                 groupChk.title = '显示 / 隐藏本组全部图层';
                 groupChk.addEventListener('click', function (ev) { ev.stopPropagation(); });
+                groupChk.addEventListener('dblclick', function (ev) { ev.stopPropagation(); });
                 groupChk.addEventListener('change', function (ev)
                 {
                     ev.stopPropagation();
@@ -1114,7 +1125,11 @@
 
             function emitRow(layer, depth)
             {
-                var row = el('div', 'tree-item' + (layer.id === app.selectedId ? ' selected' : ''));
+                var isMulti = app.selectedIds && app.selectedIds.size > 1 &&
+                              app.selectedIds.has(layer.id);
+                var row = el('div', 'tree-item' +
+                    (layer.id === app.selectedId ? ' selected' : '') +
+                    (isMulti ? ' multi-selected' : ''));
                 if (depth > 0)
                 {
                     row.classList.add('child');
@@ -1125,6 +1140,10 @@
                 chk2.type = 'checkbox';
                 chk2.checked = layer.visible;
                 chk2.addEventListener('click', function (ev) { ev.stopPropagation(); });
+                /* 双击显示/隐藏 checkbox 时，dblclick 会冒泡到 row 的 dblclick
+                 * → focusLayer() → cam.fit()，导致反复显隐图层就偷偷改了相机。
+                 * 这里一并阻断；聚焦只由用户双击图层名触发。 */
+                chk2.addEventListener('dblclick', function (ev) { ev.stopPropagation(); });
                 chk2.addEventListener('change', function ()
                 {
                     layer.visible = chk2.checked;
@@ -1194,9 +1213,13 @@
                 row.appendChild(meta);
                 row.appendChild(del);
 
-                row.addEventListener('click', function ()
+                row.addEventListener('click', function (ev)
                 {
-                    app.selectLayer(layer.id);
+                    /* Shift = 同侧范围选；Ctrl/Cmd = 切换单项；普通点击 = 单选 */
+                    var mode = 'single';
+                    if (ev && ev.shiftKey) { mode = 'range'; }
+                    else if (ev && (ev.ctrlKey || ev.metaKey)) { mode = 'toggle'; }
+                    app.selectLayer(layer.id, mode);
                 });
                 row.addEventListener('dblclick', function ()
                 {
@@ -6440,7 +6463,7 @@
         $('tag-right').style.display = single ? 'none' : '';
         $('split-line').style.display = single ? 'none' : '';
 
-        // 载入菜单：单窗只有 A/B 合一，隐藏「公共」
+        // 载入菜单：单窗所有槽位统一收敛为 S，公共按钮无选择意义故隐藏
         $('btn-load-both').style.display = single ? 'none' : '';
 
         // 拖放提示：单窗没有左右半屏，统一导入公共场景
@@ -6508,7 +6531,10 @@
     {
         $('btn-load-before').addEventListener('click', function () { app.pickFiles('A'); });
         $('btn-load-after').addEventListener('click', function () { app.pickFiles('B'); });
-        $('btn-load-both').addEventListener('click', function () { app.pickFiles('BOTH'); });
+        $('btn-load-both').addEventListener('click', function () { app.pickFiles('S'); });
+        /* 文件夹导入默认放公共（S）；弹窗里用户可改 A/B。
+         * 槽位只有 A/B/S 三种。 */
+        $('btn-load-folder').addEventListener('click', function () { app.pickFolder('S'); });
         $('btn-single').addEventListener('click', function ()
         {
             var on = !app.settings.singleView;
@@ -6887,6 +6913,12 @@
             var files = Array.prototype.slice.call(ev.target.files || []);
             ev.target.value = '';
             app.addFiles(files, app.pendingSlot || 'A');
+        });
+        $('folder-input').addEventListener('change', function (ev)
+        {
+            var files = Array.prototype.slice.call(ev.target.files || []);
+            ev.target.value = '';
+            app.importFilesWithTypeFilter(files, app.pendingSlot || 'A');
         });
     }
 
@@ -7295,6 +7327,11 @@
             else { setInfo('请先选中一个点云图层', false, 'warn'); }
         });
 
+        $('btn-merge').addEventListener('click', function ()
+        {
+            app.mergeSelectedLayers();
+        });
+
         $('btn-pick').addEventListener('click', function ()
         {
             /* 与 N-N 选点互斥：两者都是"左键单击取点" */
@@ -7477,10 +7514,12 @@
     }
 
     /* ==================== 载入历史（最近 10 个） ====================
-     * 只有两类条目能真正重开：
+     * 三类条目能真正重开：
      *   url  —— 由 ?url= 载入，sourceUrl 是完整地址，可直接再取
      *   path —— 磁盘选择 / 拖拽的文件：浏览器不给路径，但 /locate 能按
      *           「文件名 + 大小」反查出绝对路径，再由 GET /file?path= 回读
+     *   handle —— 通过 showOpenFilePicker / 拖放拿到的 FileSystemFileHandle，
+     *             存 IndexedDB 后可直接 getFile() 无损重开（最可靠）
      * disk 是查不到路径的残条目，只能提示用户重新选择。
      */
     var RECENT_KEY = 'viewer3d.recent';
@@ -7814,6 +7853,14 @@
         setItem('exp-ply', isMesh || isPoints, '先在场景树里选中一个图层');
         setItem('exp-pcd', isPoints, l ? 'PCD 只支持点云图层' : '先在场景树里选中一个图层');
         setItem('exp-glb', isMesh, l ? 'GLB 只支持网格图层' : '先在场景树里选中一个图层');
+
+        var many = app.getSelectedLayers ? app.getSelectedLayers() : [];
+        var folderBtn = $('exp-folder');
+        if (folderBtn)
+        {
+            folderBtn.disabled = many.length === 0;
+            folderBtn.textContent = '导出到文件夹…（' + many.length + ' 层）';
+        }
     }
 
     function bindExportMenu()
@@ -7841,6 +7888,16 @@
                     app.exportSelected(fmt);
                 });
             })(items[i][0], items[i][1]);
+
+        var folderBtn = $('exp-folder');
+        if (folderBtn)
+        {
+            folderBtn.addEventListener('click', function ()
+            {
+                if (folderBtn.disabled) { return; }
+                app.exportToFolder();
+            });
+        }
         }
     }
 
@@ -8409,7 +8466,47 @@
         var zoneA = document.getElementById('drop-zone-a');
         var zoneB = document.getElementById('drop-zone-b');
 
-        // 落点在画布左半 → A，右半 → B；单窗没有左右之分 → 公共场景（BOTH）
+        // 落点在画布左半 → A，右半 → B；单窗没有左右之分 → 公共场景（S）
+        /* file:// 回退：递归读取 FileSystemDirectoryEntry 下所有文件，返回 Promise<File[]> */
+        function readLegacyDir(entry)
+        {
+            return new Promise(function (resolve)
+            {
+                var out = [];
+                var reader = entry.createReader();
+                function next()
+                {
+                    reader.readEntries(function (entries)
+                    {
+                        if (!entries || !entries.length) { resolve(out); return; }
+                        var pending = entries.length;
+                        entries.forEach(function (en)
+                        {
+                            if (en.isDirectory)
+                            {
+                                readLegacyDir(en).then(function (sub)
+                                {
+                                    out = out.concat(sub);
+                                    if (--pending === 0) { next(); }
+                                });
+                            }
+                            else if (en.file)
+                            {
+                                en.file(function (f)
+                                {
+                                    out.push(f);
+                                    if (--pending === 0) { next(); }
+                                }, function () { if (--pending === 0) { next(); } });
+                            }
+                            else { if (--pending === 0) { next(); } }
+                        });
+                        if (!entries.length) { next(); }
+                    }, function () { resolve(out); });
+                }
+                next();
+            });
+        }
+
         function slotAt(clientX)
         {
             // 单窗：落到公共槽位（与 addFiles 内部强制一致）
@@ -8436,7 +8533,7 @@
             if (zoneA)
             {
                 zoneA.style.width = single ? '100%' : '';
-                zoneA.classList.toggle('active', single ? (slot === 'BOTH' || slot === 'S') : slot === 'A');
+                zoneA.classList.toggle('active', single ? (slot === 'S') : slot === 'A');
             }
             if (zoneB)
             {
@@ -8507,9 +8604,19 @@
              * 拿到句柄后与 File 一一配对；句柄用于「下次从历史重开」，与路径无关。 */
             var items = e.dataTransfer.items || [];
             var pending = [];
+            var legacyEntries = [];   // file:// 下 getAsFileSystemHandle 不可用，用 webkitGetAsEntry 识别目录
             for (var hi = 0; hi < files.length; hi++)
             {
                 var it = items[hi];
+                /* webkitGetAsEntry 必须在事件回调里同步调用 */
+                try
+                {
+                    legacyEntries.push(it && it.webkitGetAsEntry ? it.webkitGetAsEntry() : null);
+                }
+                catch (e3)
+                {
+                    legacyEntries.push(null);
+                }
                 /* 合成事件 / 非真实拖拽时 getAsFileSystemHandle 可能同步抛错，
                  * 这里单独兜住，绝不能因此让整次拖入失败 */
                 try
@@ -8531,12 +8638,33 @@
 
             Promise.all(pending).then(function (handles)
             {
+                var plainFiles = [];
                 for (var k = 0; k < files.length; k++)
                 {
                     var hd = handles[k];
+                    var le = legacyEntries[k];
+                    if ((hd && hd.kind === 'directory') || (le && le.isDirectory))
+                    {
+                        /* 拖入的是文件夹：递归收集子目录文件，再走类型筛选批量导入。
+                         * 绝不能把代表文件夹的伪 File 当普通文件送进 addFiles
+                         * （0 字节、无扩展名会被误判为点云并报"无可显示数据"）。 */
+                        var p = hd && hd.kind === 'directory'
+                            ? self._collectDirFiles(hd)
+                            : readLegacyDir(le);
+                        p.then(function (dirFiles)
+                        {
+                            self.importFilesWithTypeFilter(dirFiles, slot);
+                        }).catch(function (err)
+                        {
+                            global.MV.ui.setInfo('读取拖入的文件夹失败：' +
+                                ((err && err.message) || err), false, 'fail');
+                        });
+                        continue;
+                    }
                     if (hd && hd.kind === 'file') { setHandleOf(files[k], hd); }
+                    plainFiles.push(files[k]);
                 }
-                self.addFiles(files, slot);
+                if (plainFiles.length) { self.addFiles(plainFiles, slot); }
             }, function ()
             {
                 self.addFiles(files, slot);   // 取句柄失败也要能导入
@@ -8621,6 +8749,58 @@
 
     /* 主入口：返回 {opts, cancel}；opts 里可能带 maxTriangles / maxPoints */
     global.MV.ui.askDownsample = askDownsample;
+
+    /* 文件夹导入：返回 Promise<{exts, cancel}>，默认 PLY/TXT/OBJ */
+    var typeResolve = null;       // 单槽位：重复打开时先结掉上一个，避免 Promise 悬挂
+    var lastTypeExts = null;      // 记住上次选择，默认 PLY/TXT/OBJ
+    function askImportTypes()
+    {
+        var dlg = $('typedlg');
+        var boxes = Array.prototype.slice.call(dlg.querySelectorAll('.type-row input[value]'));
+        var defaults = lastTypeExts || ['ply', 'txt', 'obj'];
+        boxes.forEach(function (b) { b.checked = defaults.indexOf(b.value) >= 0; });
+        var syncAll = function ()
+        {
+            $('type-all').checked = boxes.every(function (b) { return b.checked; });
+        };
+        syncAll();
+        dlg.classList.remove('hidden');
+
+        /* 若上一次还没关闭就再次打开，先以取消结掉它，防止旧 .then 永不执行 */
+        if (typeResolve)
+        {
+            var old = typeResolve;
+            typeResolve = null;
+            old({ exts: [], cancel: true });
+        }
+
+        return new Promise(function (resolve)
+        {
+            typeResolve = resolve;
+            function done(cancel)
+            {
+                var extList = [];
+                boxes.forEach(function (b) { if (b.checked) { extList.push(b.value); } });
+                var slotEl = document.querySelector('input[name="type-slot"]:checked');
+                var slot = slotEl ? slotEl.value : 'S';
+                if (!cancel) { lastTypeExts = extList; }
+                dlg.classList.add('hidden');
+                typeResolve = null;
+                resolve({ exts: cancel ? [] : extList, cancel: cancel, slot: slot });
+            }
+            $('type-ok').onclick = function () { done(false); };
+            $('type-cancel').onclick = function () { done(true); };
+            $('type-close').onclick = function () { done(true); };
+            $('type-all').onchange = function ()
+            {
+                var on = $('type-all').checked;
+                boxes.forEach(function (b) { b.checked = on; });
+            };
+            boxes.forEach(function (b) { b.onchange = syncAll; });
+            dlg.onclick = function (ev) { if (ev.target === dlg) { done(true); } };
+        });
+    }
+    global.MV.ui.askImportTypes = askImportTypes;
 
     global.MV.ui = global.MV.ui || {};
     global.MV.ui.installAppMethods = installDndMethods;

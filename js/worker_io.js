@@ -3138,14 +3138,30 @@
      * 每条边编码成一个数值 key = min(v0,v1)*LIM + max(v0,v1)，
      * 全部写入 Float64Array 后原生 sort()，排序后「落单的 key」即边界边。
      * 相比 Map 方案：无百万次 JS 对象操作，内存从 200~400MB 降到 ~80MB。
-     * LIM=2^24 可支持 1677 万顶点；key 最大 ~2^48 < 2^53，Float64 精确无误。
+     * LIM=2^26 可支持约 6710 万顶点；key 最大 ~2^52 < 2^53，Float64 仍精确无误。
+     * 超过上限会通过 onDone(null) 显式报错，绝不静默给出错误边界。
      * 阶段 1（写 key）分帧让出，阶段 2（原生 sort）一次性，阶段 3（扫描落单）一次性。 */
-    var BOUND_LIM = 16777216;
+    var BOUND_LIM = 67108864;   // 2^26，key 最大 2^52 仍在 Float64 精确整数范围内
     function computeBoundaryAsync(positions, triangles, tri, onProgress, onDone)
     {
         var nTri = triangles ? Math.floor(triangles.length / 3)
                              : Math.floor(positions.length / 9);
         if (tri > nTri) { tri = nTri; }
+
+        /* 编码上限检查：顶点下标必须 < LIM，否则不同边会撞到同一个 key，
+         * 边界统计静默出错（漏报/多报）。这里显式拒绝并回报 null，
+         * 由调用方给用户明确提示，绝不返回错误结果。 */
+        var maxVerts = positions ? Math.floor(positions.length / 3) : 0;
+        if (maxVerts >= BOUND_LIM)
+        {
+            if (onDone)
+            {
+                onDone(null, '边界统计失败：顶点数 ' + maxVerts +
+                    ' 超过上限 ' + BOUND_LIM + '（键编码空间不足）');
+            }
+            return;
+        }
+
         var CHUNK = 200000;                        // 每帧 20 万面
         var keys = new Float64Array(tri * 3);      // 每面 3 条边
         var ne = 0, i = 0;

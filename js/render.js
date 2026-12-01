@@ -775,8 +775,11 @@
                 {
                     ix = { verts: d.positions, idx: d.indices, vcount: d.vertCount };
                 }
-                else if (doWeld && d.uniqVerts && d.remap)
+                else if ((doWeld || d.merged) && d.uniqVerts && d.remap)
                 {
+                    /* 合并层：uniqVerts/remap 是拼接表（层内焊接、跨层不合并），
+                     * 必须用它作 GPU 顶点源，才能与线框/边界的拓扑索引（uniqVerts 下标）
+                     * 保持同一坐标系；否则拓扑索引指向 soup 角点，线框全错。 */
                     ix = { verts: d.uniqVerts, idx: d.remap, vcount: d.vertCount };
                 }
                 else
@@ -1793,12 +1796,23 @@
                 renderHooks.progress(true,
                     '统计边界边 · ' + Math.round(frac * 100) + '%', frac);
             },
-            function (bTopo)
+            function (bTopo, errMsg)
             {
                 g.boundaryPending = false;
                 renderHooks.progress(false, '');
                 /* 计算期间图层可能被释放/替换：此时 g 已失效，只丢弃结果。 */
                 if (layer.gpu !== g) { return; }
+                if (!bTopo)
+                {
+                    /* 超上限等错误：显式提示，不静默给出错误边界 */
+                    g.boundaryEdges = 0;
+                    if (errMsg && global.MV.ui && global.MV.ui.setInfo)
+                    {
+                        global.MV.ui.setInfo(errMsg, false, 'fail');
+                    }
+                    notifyStat();
+                    return;
+                }
                 if (!bTopo.boundaryEdges)
                 {
                     g.boundaryEdges = 0;

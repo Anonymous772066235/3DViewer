@@ -2,14 +2,15 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `1.0.5.1` |
-| 记录范围 | 2026-10-21（项目起点）→ 2026-11-23 |
+| 当前版本 | `1.0.5.2` |
+| 记录范围 | 2026-10-21（项目起点）→ 2026-12-01 |
 | 版本号规则 | 在 `git` 最新提交版本的基础上**末位 +1，逢十进一**；`index.html` 的 `?v=` 同步更新以强制刷新缓存 |
 | 数据来源 | 文件创建/修改时间戳（实测）+ `index.html` 版本号 + 会话改动记录 |
 
-> **关于本文里的 `v1.0.3.5` ~ `v1.0.5.0`**：这些都是**同一次未提交改动**内的过程小节，
-> 保留它们是为了把"为什么改、改坏了什么、怎么修回来"的因果链记清楚。
-> 对外只有一个版本号：`git HEAD` 是 `1.0.3.2`，本次按规则发布为 **`1.0.3.3`**。
+> **关于本文里的过程小节**：同一批未提交改动内的多次迭代（如 `v1.0.3.5` ~ `v1.0.5.4`）
+> 保留为过程小节，只为把"为什么改、改坏了什么、怎么修回来"的因果链记清楚；
+> **过程编号不写入 `index.html` 的 `?v=`**。对外版本以表头为准：当前 `git HEAD` 为 `1.0.5.1`，
+> 本批改动按规则发布为 **`1.0.5.2`**。
 
 > **可信度说明**：`2026-10-21` ~ `2026-10-22` 上午没有逐条记录，只保留由现存代码反推的「基线能力」（文中标注 *基线*）。`2026-10-22` 下午起为逐条实测记录。
 
@@ -73,6 +74,83 @@
 - 效果：线框/法向从「千万级 Map + 数百 MB」降为「O(tri) 顺序数组写入」，file:// 下近实时；
   边界仅按需付费。索引 buffer 约 40 MB→81 MB（共享边不合并），以内存换零卡顿。
 - `index.html` 全部 `?v=` 同步 `1.0.5.1`。
+
+---
+
+## 1.0.5.2：分隔线对比度 + 场景树多选与文件夹导出（2026-12-01）
+
+- **双窗分隔线**（`css/style.css`）：宽度 2→4px，改用三明治渐变（暗/亮描边夹实色）——
+  深色用 `#8496a8` + 黑边从 `#0d1117` 中浮现，浅色用 `#4a5b6b` + 白高光从 `#eef1f5` 中浮现；
+  两套主题下都与画布有效分隔，交互态仍变强调蓝。
+- **场景树多选**（`app.js`/`ui.js`/`css`）：新增 `selectedIds` 集合与 `getSelectedLayers()`；
+  Ctrl/Cmd+点击图层追加/移除，多选态用左侧强调条标识；`selectedId`（主选中）语义不变，
+  约 50 处单选依赖的 UI 逻辑无需改动。
+- **导出到文件夹**（`app.js`/`ui.js`/`index.html`）：导出菜单新增「导出到文件夹…（N 层）」，
+  用 `showDirectoryPicker` 选目录后逐层写入（mesh→OBJ、points→PLY 保留颜色/标量）；
+  不支持 File System Access（含 file://）时回退为逐个下载。
+- **场景树多选补全 Shift 范围选**（`app.js`/`ui.js`）：`selectLayer` 改为三态 mode——
+  `'toggle'`（Ctrl/Cmd 切换单项）、`'range'`（Shift 从锚点到当前项按同侧 id 区间全选）、默认单选；
+  锚点在单选/Ctrl 点击时更新，跨侧或无锚点时退化为单选并给提示。
+- **修复导入新数据仍改变视图**（`js/app.js`）：自动适应视图的判据曾被改为逐视图判空
+  （`viewHasLayers(vi)`），导致重开历史、隐藏全部后导入、双窗第二份数据都误触发 fit。
+  恢复严格判据：仅当「不是重开历史（fromRecent）」且「界面上完全无可见图层」时才自动 fit；
+  只要当前有任何可见数据，导入就不动相机。`?url2=` 第二份数据因界面已有数据自然不 fit。
+- **修复反复显示/隐藏图层会偷偷适应视图**（`js/ui.js`）：场景树可见性 checkbox 只阻断了
+  `click` 冒泡，`dblclick` 仍冒泡到行 → `focusLayer()` → 无守卫的 `cam.fit()`。
+  给图层 checkbox 与组显示 checkbox 补 `dblclick` 的 `stopPropagation`；
+  聚焦仍只由用户主动双击图层名触发。`fitView` 的 FIT_TOKEN 白名单与导入判据保持不变。
+- **新增：合并选中图层**（`algo.js`/`app.js`/`ui.js`/`index.html`）：工具菜单与右键菜单新增「合并选中图层」，
+  把多选的同类图层（mesh-mesh / points-points）合并为**一个数据对象**——mesh 走 soup 拼接后由
+  `createLayer` 统一焊接重建全局索引（避免索引偏移错误），points 按点序拼属性与同名标量；
+  源图层保留但隐藏并释放显存，新层作为派生层显示。
+  已知限制：mesh 的逐角点颜色/法向因口径不匹配在合并时丢弃（渲染用默认值，几何/导出不受影响）。
+  修复合并核心错误：原实现直接拼各层 `positions`，但 OBJ/PLY/GLB 的 positions 是顶点表而非 soup，
+  被 createLayer 当 soup 焊接后面数与索引全错；改为先把每层用 `uniqVerts+remap`（或 indices）
+  展开为 soup 角点表再拼，面数按 soup 长度重算，索引格式与 soup 格式混合也能正确合并。
+  修复跨层粘连：原实现让 createLayer 对拼接后的 soup 做全局坐标焊接（analyzeMesh），
+  把两物体贴合处的重合顶点焊成一个，边界消失。改为合并时直接产出 uniqVerts/remap——
+  各层顶点表按偏移拼接、面索引加偏移，层内焊接保留、跨层绝不合并；createLayer 跳过 analyzeMesh。
+  渲染走 soup 恒等索引，导出用拼接顶点表，两套配套互不干扰。
+- **新增：文件夹导入**（`app.js`/`ui.js`/`index.html`/`css`）：载入菜单新增「导入文件夹…」，
+  用 `showDirectoryPicker` 选目录（不支持时回退 `<input webkitdirectory>`），
+  弹类型选择框（默认 PLY/TXT/OBJ，可勾选 STL/PCD/GLB/CSV/XYZ/全选），按扩展名过滤后批量导入；
+  与批量导入共用内存保护与进度机制。
+- **修复视口点击数据未切换选中图层**（`app.js`/`algo.js`）：原有单击命中切换仅依赖精确 `rayPick`，
+  点云用十字形判定、点在点间空白处不会命中 → 图层不切换。新增 `pickLayerLoose` 兜底：
+  把可见图层 bbox 的 8 角点投影到屏幕，点击落在投影矩形内即算命中（多个取面积最小者），
+  再调用 `selectLayer` 同步场景树与属性面板。
+- **修正导入自动适应视图判据**（`js/app.js`）：按用户强调的唯一条件收紧——仅当**界面上完全没有可见数据**时
+  才自动 fit，不再附加"必须新导入/非重开历史"等来源判据；重开历史时若界面也空，同样允许适应视图。
+- **合并层独立于源层**（`js/app.js`）：合并结果 `parentId` 改为 null，不再挂在任一源层下；
+  源层保留但隐藏，合并层与源层在场景树里平级。
+- **修复合并层线框/边界错乱**（`js/render.js`）：合并层原本用 soup 作 GPU 顶点源
+  （`buildIndexed(positions,false)` 恒等索引），但线框/边界拓扑索引取 `uniqVerts` 下标
+  （`ensureTopoAsync`/`ensureBoundary` 用 `d.uniqVerts+d.remap`）——两者坐标系错位，EBO 指向错误顶点。
+  uploadLayer 回退路径对 `d.merged` 层也用 `uniqVerts+remap` 作顶点源，与拓扑索引一致；
+  `updateVertices` 的尺寸不匹配也一并消除。
+- **边界 key 上限提升与显式报错**（`js/worker_io.js`/`js/render.js`）：`BOUND_LIM` 从 2^24 提到 2^26，
+  支持约 6710 万顶点（key 最大 2^52，仍在 Float64 精确整数范围内）；
+  顶点数超限时 `computeBoundaryAsync` 立即回调 `onDone(null, 错误信息)`，渲染层显示 FAIL 日志，
+  不再静默给出漏报/多报的错误边界。线框计算无 key 编码，不受影响。
+- **修复文件夹导入多处问题**（`app.js`/`ui.js`/`index.html`）：
+  ① `showDirectoryPicker` 路径改为递归子目录，与 webkitdirectory 回退行为一致；
+  ② 保存 FileHandle 供历史无损重开；③ 读取文件异常单独报错，不再误弹第二个目录框；
+  ④ 补 `.gltf`（跟随 GLB 勾选）与 OFF 类型的过滤；⑤ 未选类型给明确提示；
+  ⑥ 类型弹窗防重复打开导致 Promise 悬挂、全选状态反向同步、记住上次选择。
+- **修复拖入文件夹报"文件中没有可显示的数据"**（`js/ui.js`）：DnD 的 drop 回调原先只认
+  `kind==='file'` 的句柄，文件夹的 directory handle 被丢弃、代表文件夹的 0 字节伪 File 仍进 addFiles。
+  改为按 kind 分流：directory → 复用 `_collectDirFiles` 递归收集 → `importFilesWithTypeFilter` 弹类型框批量导入；
+  file → 保持原路径。file:// 下用 `webkitGetAsEntry` + `createReader().readEntries()` 递归回退。
+- **文件夹导入可选放置侧**（`index.html`/`ui.js`/`app.js`）：类型弹窗新增「放在：左侧 / 右侧 / 公共」，
+  默认公共（S）；用户选择覆盖入口传入的 slot（按钮/拖放落点），单窗模式仍自动收敛为 S。
+- **修复文件夹导入"公共"被展开成 A/B 两份**（`js/ui.js`）：「导入文件夹」按钮原传 `slot='BOTH'`，
+  `addFiles` 会把 BOTH 展开成 `['A','B']` 生成两份图层。改为默认传 `'S'`（公共），
+  弹窗里用户仍可改选 A/B；拖放路径按落点 A/B/S 且由弹窗覆盖，不受影响。
+- **槽位统一为 A/B/S，移除 BOTH**（`app.js`/`ui.js`/`index.html`）：公共载入按钮与文件夹导入
+  均改传 `'S'`；`addFiles` 不再把 BOTH 展开成 A+B 两份图层（`slots=[slotMode||'S']`）；
+  URL 参数 `pickSlot`、拖放区高亮判断、相关注释与按钮 title 同步为 A/B/S。
+  `btn-load-both` 仅为历史 DOM id 名，行为已是公共 S。
+- `index.html` 全部 `?v=` 与 CHANGELOG 表头统一 `1.0.5.2`。
 
 ---
 

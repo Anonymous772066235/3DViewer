@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.1" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.1" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.1" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.1" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.1" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.1" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.2" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.2" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.2" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.2" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.2" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.2" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -57,7 +57,9 @@
                 <div id="load-menu" class="menu hidden">
                     <button id="btn-load-before" title="载入到 左侧 (A)">左侧 (A)</button>
                     <button id="btn-load-after" title="载入到 右侧 (B)">右侧 (B)</button>
-                    <button id="btn-load-both" title="载入到 两侧 (B)">公共 (S)</button>
+                    <button id="btn-load-both" title="载入到 公共场景 (S)，两个视图都可见">公共 (S)</button>
+                    <div class="menu-sep"></div>
+                    <button id="btn-load-folder" title="选择一个文件夹，按类型批量导入其中数据">导入文件夹…</button>
                     <div class="menu-sep"></div>
                     <div class="menu-label">最近</div>
                     <div id="load-recent" class="load-recent"></div>
@@ -87,14 +89,16 @@
                     <button id="exp-ply" data-tip="PLY（binary）：网格带面表，点云带颜色与标量">PLY</button>
                     <button id="exp-pcd" data-tip="PCD（binary）：x,y,z + rgb + 标量">PCD</button>
                     <button id="exp-glb" data-tip="GLB：glTF 2.0 单文件，自动转 Y 轴向上">GLB</button>
+                    <div class="menu-sep"></div>
+                    <button id="exp-folder" data-tip="把选中的多个图层（Ctrl/Cmd+点击场景树）分别导出到一个文件夹">导出到文件夹…</button>
                 </div>
             </div>
 
             <span class="sep"></span>
             <!-- 工具与插件：入口进菜单，不占顶栏 -->
-            <!-- ===== 工具菜单 BEGIN（拾取 / 裁剪 为同级功能；注释掉整块即关闭） ===== -->
+            <!-- ===== 工具菜单 BEGIN（拾取 / 变换 / 法向 / 裁剪 / 合并 / 视角；注释掉整块即关闭） ===== -->
             <div id="tool-menu-wrap" class="menu-wrap">
-                <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 裁剪">工具</button>
+                <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 法向 / 裁剪 / 合并选中图层 / 视角">工具</button>
                 <div id="tools-menu" class="menu hidden">
                     <button id="btn-pick" title="在数据上取点并测量距离 / 角度（快捷键 P）">拾取<span class="kbd">P</span></button>
                     <button id="btn-xform" title="手动编辑 4×4 矩阵并应用，可用逆矩阵回退">变换</button>
@@ -102,6 +106,7 @@
                     <!-- ===== 三维编辑 BEGIN（注释掉这一行即关闭裁剪入口） ===== -->
                     <button id="btn-seg" title="矩形 / 多边形选面并拆分图层（快捷键 C）">裁剪</button>
                     <!-- ===== 三维编辑 END ===== -->
+                    <button id="btn-merge" title="把多选的同类图层合并为一个数据对象（源层隐藏）">合并选中图层</button>
                     <div class="menu-sep"></div>
                     <button id="btn-views" title="命名视角：切换 / 新增（新增快捷键 Shift+V）">视角 ▸</button>
                 </div>
@@ -126,6 +131,7 @@
             <button id="btn-clear" class="danger-btn" title="清空所有图层（快捷键 Shift+Delete，需二次确认）">清空</button>
         </div>
         <input type="file" id="file-input" multiple accept=".stl,.obj,.ply,.off,.pcd,.glb,.gltf,.txt,.xyz,.csv,.asc,.pts,.dat,.ptx" hidden />
+    <input type="file" id="folder-input" webkitdirectory directory multiple hidden />
     </header>
 
     <main id="main">
@@ -649,7 +655,9 @@
                     <tr><td>「回正」按钮</td><td>自由旋转后把模型摆正（清滚转）</td></tr>
                     <tr><td>双击模型表面</td><td>在该处重设旋转中心（双击空白处仍为视图自适应）</td></tr>
                     <tr><td>双击树节点</td><td>聚焦到该图层</td></tr>
-                    <tr><td>拖放文件</td><td>左半屏→A，右半屏→B</td></tr>
+                    <tr><td>拖放文件</td><td>左半屏→A，右半屏→B，单窗→公共 S</td></tr>
+                    <tr><td>拖放文件夹</td><td>弹类型选择与放置侧，递归导入子目录</td></tr>
+                    <tr><td>场景树多选</td><td>Ctrl/Cmd+点击切换单项，Shift+点击同侧范围选</td></tr>
                     <tr><td>截图</td><td>下载 PNG 到浏览器下载目录，并尝试复制到剪贴板</td></tr>
                     <tr><td>清空</td><td>二次确认后清空全部图层</td></tr>
                 </table>
@@ -724,6 +732,40 @@
     </div>
 </div>
 
+<!-- 文件夹导入：类型选择 -->
+<div id="typedlg" class="modal hidden">
+    <div class="modal-box norm-box">
+        <div class="modal-title">导入文件夹<button id="type-close" class="mini" title="关闭">×</button></div>
+        <div class="norm-body">
+            <div class="norm-hint" style="margin-top:0;padding-top:0;border-top:0">
+                选择要导入的文件类型（按扩展名筛选，默认常用三种）
+            </div>
+            <label class="type-row"><input type="checkbox" value="ply" checked /> PLY</label>
+            <label class="type-row"><input type="checkbox" value="txt" checked /> TXT / ASC / PTS / DAT / PTX</label>
+            <label class="type-row"><input type="checkbox" value="obj" checked /> OBJ</label>
+            <label class="type-row"><input type="checkbox" value="stl" /> STL</label>
+            <label class="type-row"><input type="checkbox" value="pcd" /> PCD</label>
+            <label class="type-row"><input type="checkbox" value="glb" /> GLB / glTF</label>
+            <label class="type-row"><input type="checkbox" value="off" /> OFF</label>
+            <label class="type-row"><input type="checkbox" value="csv" /> CSV</label>
+            <label class="type-row"><input type="checkbox" value="xyz" /> XYZ</label>
+            <label class="type-row"><input type="checkbox" id="type-all" /> 全选</label>
+            <div class="norm-row norm-orient" style="margin-top:10px">
+                <span class="norm-label">放在</span>
+                <div class="norm-seg" id="type-slot">
+                    <label><input type="radio" name="type-slot" value="A" /><span>左侧</span></label>
+                    <label><input type="radio" name="type-slot" value="B" /><span>右侧</span></label>
+                    <label><input type="radio" name="type-slot" value="S" checked /><span>公共</span></label>
+                </div>
+            </div>
+        </div>
+        <div class="modal-actions">
+            <button id="type-cancel">取消</button>
+            <button id="type-ok" class="primary">导入</button>
+        </div>
+    </div>
+</div>
+
 <!-- 载入前内存预估 / 下采样 -->
 <div id="memdlg" class="modal hidden">
     <div class="modal-box mem-box">
@@ -781,14 +823,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.1"></script>
-    <script src="js/worker_io.js?v=1.0.5.1"></script>
-    <script src="js/algo.js?v=1.0.5.1"></script>
-    <script src="js/render.js?v=1.0.5.1"></script>
+    <script src="js/core.js?v=1.0.5.2"></script>
+    <script src="js/worker_io.js?v=1.0.5.2"></script>
+    <script src="js/algo.js?v=1.0.5.2"></script>
+    <script src="js/render.js?v=1.0.5.2"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.1"></script>
-    <script src="js/ui.js?v=1.0.5.1"></script>
-    <script src="js/app.js?v=1.0.5.1"></script>
+    <script src="js/optimize.js?v=1.0.5.2"></script>
+    <script src="js/ui.js?v=1.0.5.2"></script>
+    <script src="js/app.js?v=1.0.5.2"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

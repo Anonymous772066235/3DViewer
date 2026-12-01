@@ -244,6 +244,7 @@
 
         if (visible('modal')) { click('modal-cancel'); return true; }
         if (visible('normdlg')) { click('norm-cancel'); return true; }
+        if (visible('typedlg')) { click('type-cancel'); return true; }
 
         if (global.document.querySelector('.menu:not(.hidden)')) { global.document.body.click(); return true; }
 
@@ -380,7 +381,7 @@
 
         /* 按住不放不重复触发；确认框打开时快捷键一律不响应 */
         if (e.repeat) { return; }
-        if (visible('modal') || visible('normdlg')) { return; }
+        if (visible('modal') || visible('normdlg') || visible('typedlg')) { return; }
         if (inEditable(e)) { return; }
 
         for (var i = 0; i < KEYS.length; i++)
@@ -563,6 +564,8 @@
         this.layers = [];
         this.nextId = 1;
         this.selectedId = null;
+        this.selectedIds = new Set();  // 多选（Ctrl/Cmd+点击场景树）
+        this.selectLayerAnchor = null; // Shift 范围选锚点
         this.vertexPreviewId = null;   // 选中 vertices 占位项时的源网格 id（未创建图层）
         this.pendingSlot = 'A';
         this.lastActiveView = -1;
@@ -899,7 +902,7 @@
         this.tickBound = this.tick.bind(this);
         requestAnimationFrame(this.tickBound);
 
-        // 支持 ?url=<文件地址>&slot=A|B|BOTH 直接打开（需 http 服务）
+        // 支持 ?url=<文件地址>&slot=A|B|S 直接打开（需 http 服务；S=公共）
         // 第二个文件用 ?url2=&slot2=（双窗对比：左网格 / 右点云）
         // 必须串行：addFiles 内部共享进度与图层状态，并行会互相覆盖
         var selfU = this;
@@ -909,7 +912,7 @@
         function pickSlot(v, dft)
         {
             var s2 = (v || dft).toUpperCase();
-            return (s2 === 'A' || s2 === 'B' || s2 === 'S' || s2 === 'BOTH') ? s2 : dft;
+            return (s2 === 'A' || s2 === 'B' || s2 === 'S') ? s2 : dft;
         }
 
         if (autoUrl)
@@ -1777,10 +1780,169 @@
         return null;
     };
 
-    App.prototype.selectLayer = function (id)
+    /* 多选图层集合（Ctrl/Cmd 切换单项、Shift 同侧范围选）。selectedId 仍是"主选中"，
+     * 约 50 处依赖单选的 UI 逻辑不用改；批量操作（如导出到文件夹）读这个集合。 */
+    App.prototype.getSelectedLayers = function ()
+    {
+        /* 有代码直接写 selectedId（不经 selectLayer）时，多选集可能滞后；
+         * 主选中不在集合里就以主选中为准，保证导出对象与 UI 高亮一致。 */
+        if (this.selectedIds && this.selectedId !== null && this.selectedId !== undefined &&
+            !this.selectedIds.has(this.selectedId))
+        {
+            this.selectedIds.clear();
+            this.selectedIds.add(this.selectedId);
+        }
+        var out = [];
+        for (var i = 0; i < this.layers.length; i++)
+        {
+            if (this.selectedIds && this.selectedIds.has(this.layers[i].id))
+            {
+                out.push(this.layers[i]);
+            }
+        }
+        if (!out.length && this.selectedId !== null && this.selectedId !== undefined)
+        {
+            var one = this.getSelected();
+            if (one) { out.push(one); }
+        }
+        return out;
+    };
+
+    /* mode: 'toggle'(Ctrl/Cmd 切换单项) | 'range'(Shift 范围选) | 默认单选。
+     * selectAnchorId 是范围选锚点：每次单选或 Ctrl/Cmd 点击时更新为当前层。 */
+    /* 把多选图层拓扑级合并为一个数据对象：源层保留但隐藏，新层显示。
+     * 只有同类（mesh-mesh / points-points）可合并。 */
+    App.prototype.mergeSelectedLayers = function ()
+    {
+        var layers = this.getSelectedLayers();
+        if (!layers || layers.length < 2)
+        {
+            global.MV.ui.setInfo('请先在场景树里选中至少两个同类图层（Ctrl/Cmd 或 Shift 多选）',
+                false, 'warn');
+            return false;
+        }
+        var mergeData = global.MV.algo && global.MV.algo.mergeData;
+        if (!mergeData) { global.MV.ui.setInfo('合并模块未加载'); return false; }
+
+        var t0 = global.MV.ui.nowMs();
+        var merged = null;
+        try
+        {
+            var datas = layers.map(function (l) { return l.data; });
+            merged = mergeData(datas);
+        }
+        catch (e)
+        {
+            global.MV.ui.setInfo('合并失败：' + e.message, false, 'fail');
+            return false;
+        }
+        if (!merged)
+        {
+            global.MV.ui.setInfo('合并失败：所选图层类型不一致或数据不完整', false, 'fail');
+            return false;
+        }
+
+        var src = layers[0];
+        var key = 'merged|' + Date.now();
+        var name = src.name + '_合并' + layers.length;
+        var l = this.createLayer(name, src.slot, merged, key);
+        /* 合并层是独立对象，不作为任何源层的子层；
+         * 源层保留但隐藏，二者在场景树里平级。 */
+        l.parentId = null;
+        this.renderer.uploadLayer(l);
+        this.layers.push(l);
+        for (var i = 0; i < layers.length; i++)
+        {
+            layers[i].visible = false;
+            if (this.renderer && this.renderer.releaseLayer && layers[i].gpu)
+            {
+                this.renderer.releaseLayer(layers[i]);
+                layers[i].gpu = null;
+            }
+        }
+        this.selectedId = l.id;
+        if (!this.selectedIds) { this.selectedIds = new Set(); }
+        this.selectedIds.clear();
+        this.selectedIds.add(l.id);
+        this.selectLayerAnchor = l.id;
+
+        global.MV.ui.renderTree();
+        global.MV.ui.refreshProps();
+        this.markDirty();
+        var n = merged.kind === 'mesh' ? (merged.count + ' 面') : (merged.count + ' 点');
+        global.MV.ui.setInfo('已合并 ' + layers.length + ' 个图层为「' + name + '」：' + n +
+            '（源图层已隐藏）');
+        global.MV.ui.logTiming('合并图层', global.MV.ui.nowMs() - t0, n);
+        return true;
+    };
+
+    App.prototype.selectLayer = function (id, mode)
     {
         this.clearVertexPreview();
-        this.selectedId = id;
+        if (!this.selectedIds) { this.selectedIds = new Set(); }
+        var additive = (mode === true || mode === 'toggle');
+        var range = (mode === 'range');
+
+        if (range)
+        {
+            var anchor = this.selectLayerAnchor;
+            var target = null;
+            for (var i = 0; i < this.layers.length; i++)
+            {
+                if (this.layers[i].id === id) { target = this.layers[i]; break; }
+            }
+            var anchorLay = null;
+            if (anchor !== null && anchor !== undefined)
+            {
+                for (var a = 0; a < this.layers.length; a++)
+                {
+                    if (this.layers[a].id === anchor) { anchorLay = this.layers[a]; break; }
+                }
+            }
+            this.selectedIds.clear();
+            if (target && anchorLay && target.slot === anchorLay.slot)
+            {
+                var inRange = false;
+                var lo = Math.min(target.id, anchorLay.id);
+                var hi = Math.max(target.id, anchorLay.id);
+                /* 同组内按 id 区间选（id 即创建顺序，与树显示顺序一致） */
+                for (var r = 0; r < this.layers.length; r++)
+                {
+                    var L = this.layers[r];
+                    if (L.slot === target.slot && L.id >= lo && L.id <= hi)
+                    {
+                        this.selectedIds.add(L.id);
+                    }
+                }
+                this.selectedId = id;
+            }
+            else
+            {
+                /* 跨组或无锚点：退化为单选当前层 */
+                this.selectedIds.add(id);
+                this.selectedId = id;
+                if (global.MV.ui && global.MV.ui.setInfo && target && anchorLay)
+                {
+                    global.MV.ui.setInfo('Shift 范围选仅在同一侧（A/B/公共）内有效', false, 'warn');
+                }
+            }
+        }
+        else if (additive)
+        {
+            if (this.selectedIds.has(id)) { this.selectedIds.delete(id); }
+            else { this.selectedIds.add(id); }
+            /* 主选中跟着最后一次点击走，保证属性面板/快捷键仍作用于刚点的层 */
+            this.selectedId = this.selectedIds.has(id) ? id :
+                (this.selectedIds.size ? this.selectedIds.values().next().value : null);
+            this.selectLayerAnchor = id;
+        }
+        else
+        {
+            this.selectedIds.clear();
+            this.selectedIds.add(id);
+            this.selectedId = id;
+            this.selectLayerAnchor = id;
+        }
         global.MV.ui.refreshUI();
     };
 
@@ -2031,6 +2193,8 @@
         }
         this.layers = [];
         this.selectedId = null;
+        this.selectedIds = new Set();
+        this.selectLayerAnchor = null;
         this.paletteCursor = { A: 0, B: 0, S: 0 };
         this.propsByKey = {};
         global.MV.ui.refreshUI();
@@ -2243,7 +2407,7 @@
     /* slotsOverride：用别的槽位集合来定 bbox。
      * 双窗共享同一个相机，各自 fit 会互相覆盖 —— 见 mergedSlots 的说明。 */
     /* 适应视图白名单：只允许三个入口调用 fitView ——
-     *   1) 导入数据到空视图   2) 双击画布空白   3) 「适应」按钮 / F 键
+     *   1) 界面无可见数据时导入   2) 双击画布空白   3) 「适应」按钮 / F 键
      * token 是模块私有的，其它代码拿不到；未授权调用一律静默返回，
      * 从机制上杜绝"开关数据/切布局/切主题时偷偷适应"这类回归。 */
     var FIT_TOKEN = {};
@@ -2300,8 +2464,8 @@
     };
 
     /* 该视图当前有没有「可见图层」参与渲染。
-     * 载入流程用它判断"这个视图是不是空的"——只有空视图才自动适配，
-     * 已有数据的视图保持用户摆好的相机。隐藏的图层不算（它不在画面上）。 */
+     * 供 UI 查询视口状态；载入流程的自动适应判据已改为「界面全局无可见数据」，
+     * 不再使用本函数。隐藏的图层不算（它不在画面上）。 */
     App.prototype.viewHasLayers = function (vi)
     {
         var v = this.views[vi];
@@ -2702,6 +2866,125 @@
         document.getElementById('file-input').click();
     };
 
+    /* 导入文件夹：选目录 → 弹类型筛选 → 按扩展名过滤 → 批量导入。
+     * showDirectoryPicker 不可用时（含 file://）回退 <input webkitdirectory>。 */
+    App.prototype.pickFolder = function (slot)
+    {
+        this.pendingSlot = slot;
+        var self = this;
+        if (!global.showDirectoryPicker)
+        {
+            document.getElementById('folder-input').click();
+            return;
+        }
+
+        /* 选目录阶段：AbortError=用户取消，其它错误才回退 <input webkitdirectory>。
+         * 读取文件阶段的异常单独处理，不触发回退，避免误弹第二个目录框。 */
+        global.showDirectoryPicker().then(function (dir)
+        {
+            return self._collectDirFiles(dir);
+        }).then(function (files)
+        {
+            self.importFilesWithTypeFilter(files, slot);
+        }).catch(function (err)
+        {
+            if (err && err.name === 'AbortError') { return; }
+            if (err && err.name === 'DirReadError')
+            {
+                global.MV.ui.setInfo('读取文件夹内容失败：' + err.message, false, 'fail');
+                return;
+            }
+            document.getElementById('folder-input').click();
+        });
+    };
+
+    /* 递归收集目录内所有文件（与 <input webkitdirectory> 行为一致），
+     * 并保存 FileHandle 供历史无损重开。 */
+    App.prototype._collectDirFiles = async function (dir)
+    {
+        var files = [];
+        async function walk(d)
+        {
+            for await (var entry of d.values())
+            {
+                if (entry.kind === 'directory')
+                {
+                    await walk(entry);
+                    continue;
+                }
+                if (entry.kind !== 'file') { continue; }
+                try
+                {
+                    var f = await entry.getFile();
+                    if (global.MV.ui && global.MV.ui.setHandleOf)
+                    {
+                        global.MV.ui.setHandleOf(f, entry);
+                    }
+                    files.push(f);
+                }
+                catch (e)
+                {
+                    var err = new Error((entry.name || '文件') + '：' +
+                        ((e && e.message) || e));
+                    err.name = 'DirReadError';
+                    throw err;
+                }
+            }
+        }
+        await walk(dir);
+        return files;
+    };
+
+    /* 文件夹导入的类型筛选与批量导入（pickFolder 与 <input webkitdirectory> 共用） */
+    App.prototype.importFilesWithTypeFilter = function (files, slot)
+    {
+        var self = this;
+        if (!files || !files.length)
+        {
+            global.MV.ui.setInfo('文件夹中没有文件', false, 'warn');
+            return;
+        }
+        var ask = global.MV.ui.askImportTypes;
+        if (!ask)
+        {
+            this.addFiles(files, slot);
+            return;
+        }
+        ask().then(function (r)
+        {
+            if (r.cancel) { return; }
+            if (!r.exts.length)
+            {
+                global.MV.ui.setInfo('未选择任何导入类型', false, 'warn');
+                return;
+            }
+            /* 用户在弹窗里选的放置侧优先（默认公共 S），覆盖入口传入的 slot。 */
+            if (r.slot) { slot = r.slot; }
+            var exts = {};
+            r.exts.forEach(function (e) { exts[e] = true; });
+            /* txt 组覆盖常见的点云文本扩展名；glb 组含 glTF；OFF 单独一项 */
+            if (exts.txt)
+            {
+                ['asc', 'pts', 'dat', 'ptx'].forEach(function (e) { exts[e] = true; });
+            }
+            if (exts.glb) { exts.gltf = true; }
+            var chosen = [];
+            for (var i = 0; i < files.length; i++)
+            {
+                var m = /\.([^.]+)$/.exec(files[i].name);
+                if (m && exts[m[1].toLowerCase()]) { chosen.push(files[i]); }
+            }
+            if (!chosen.length)
+            {
+                global.MV.ui.setInfo('文件夹中没有匹配所选类型的文件', false, 'warn');
+                return;
+            }
+            global.MV.ui.setInfo('文件夹导入：共 ' + files.length + ' 个文件，匹配 ' +
+                chosen.length + ' 个，开始导入…');
+            self.addFiles(chosen, slot);
+        });
+    };
+
     App.prototype.addFiles = async function (files, slotMode)
     {
         if (!files || files.length === 0 || this.loading)
@@ -2711,8 +2994,7 @@
         this.loading = true;
         this._abortLoad = false;
 
-        // 单窗模式没有左右之分：所有导入统一进公共槽位 S，
-        // 避免 BOTH 被展开成 A/B 两份、在树里变成两个图层。
+        // 单窗模式没有左右之分：所有导入统一进公共槽位 S。
         if (this.settings.singleView)
         {
             slotMode = 'S';
@@ -2721,7 +3003,9 @@
         for (var i = 0; i < files.length; i++)
         {
             var file = files[i];
-            var slots = slotMode === 'BOTH' ? ['A', 'B'] : [slotMode || 'A'];
+            /* 槽位只有 A/B/S 三种，S = 公共（两个视图都可见的同一份图层），
+             * 不再展开成 A+B 两份。 */
+            var slots = [slotMode || 'S'];
 
             try
             {
@@ -2846,17 +3130,18 @@
         var UI = global.MV.ui;
         var tOpen = UI.nowMs();
         var dlMs = file._downloadMs || 0;
-        /* 是否来自「载入 → 最近」：日志里标出来，便于区分重开与首次导入 */
-        var fromRecent = !!this._recentLoading;
-
-        /* 自动适配的判据是「**该视图**导入前是空的」，不是「全局没有图层」。
-         *
-         * 原来用 `this.layers.length === 0`：双窗下先载 A（视图 0 有数据）、
-         * 再载 B 时全局已非空 → 视图 1 不做 fit，相机还停在 fitView 给的兜底
-         * 距离（500），B 稍大或稍远就完全不在画面里 —— 用户看到的是
-         * "载入成功了但什么都没有"。左右半屏分别拖放也是同一个问题。 */
-        var empty0 = !this.viewHasLayers(0);
-        var empty1 = !this.viewHasLayers(1);
+        /* 自动适配视图的唯一判据（用户明确要求）：
+         * **界面上完全没有显示数据**时才允许自动 fit。
+         * 与数据来源无关（新导入 / 重开历史都一样），与单/双视图无关。
+         * 只要当前还有任何可见图层，导入就不许动相机。 */
+        var hasAnyVisible = false;
+        for (var vi0 = 0; vi0 < this.layers.length; vi0++)
+        {
+            if (this.layers[vi0].visible !== false) { hasAnyVisible = true; break; }
+        }
+        var shouldAutoFit = !hasAnyVisible;
+        var empty0 = shouldAutoFit;
+        var empty1 = shouldAutoFit;
 
         global.MV.ui.setProgress(true, '读取 ' + file.name, 0);
 
@@ -3260,6 +3545,80 @@
         a.click();
         document.body.removeChild(a);
         global.setTimeout(function () { global.URL.revokeObjectURL(url); }, 5000);
+    };
+
+    /* 批量导出到文件夹：Ctrl/Cmd 多选场景树图层后，逐层写文件到用户选择的目录。
+     * 浏览器不支持 showDirectoryPicker（含 file://）时回退为逐个下载。 */
+    App.prototype.exportToFolder = async function ()
+    {
+        var layers = this.getSelectedLayers();
+        if (!layers || !layers.length)
+        {
+            global.MV.ui.setInfo('先在场景树里选中图层（Ctrl/Cmd+点击可多选）');
+            return false;
+        }
+        var E = global.MV.exporters;
+        if (!E) { global.MV.ui.setInfo('导出模块未加载'); return false; }
+
+        /* 为每层准备 {blob, name}；mesh→OBJ，points→PLY（保留颜色/标量） */
+        var files = [];
+        try
+        {
+            for (var i = 0; i < layers.length; i++)
+            {
+                var l = layers[i];
+                var blob = null, ext = '';
+                if (l.kind === 'mesh')
+                {
+                    blob = E.objText(l.data); ext = 'obj';
+                }
+                else
+                {
+                    blob = E.ply(l.data); ext = 'ply';
+                }
+                if (!blob) { continue; }
+                files.push({ name: this.exportName(l, ext), blob: blob });
+            }
+        }
+        catch (err)
+        {
+            global.MV.ui.setInfo('准备导出失败：' + err.message, false, 'fail');
+            return false;
+        }
+        if (!files.length)
+        {
+            global.MV.ui.setInfo('没有可导出的图层');
+            return false;
+        }
+
+        /* 支持 File System Access：选一次目录，逐文件写入 */
+        if (global.showDirectoryPicker)
+        {
+            try
+            {
+                var dir = await global.showDirectoryPicker();
+                for (var f = 0; f < files.length; f++)
+                {
+                    var fh = await dir.getFileHandle(files[f].name, { create: true });
+                    var w = await fh.createWritable();
+                    await w.write(files[f].blob);
+                    await w.close();
+                }
+                global.MV.ui.setInfo('已导出 ' + files.length + ' 个文件到文件夹「' + dir.name + '」');
+                global.MV.ui.logTiming('批量导出到文件夹', 0, files.length + ' 个文件');
+                return true;
+            }
+            catch (err)
+            {
+                if (err && err.name === 'AbortError') { return false; }
+                global.MV.ui.setInfo('文件夹写入失败，改为逐个下载：' + err.message, false, 'warn');
+            }
+        }
+
+        /* 回退：逐个触发浏览器下载（无目录选择） */
+        for (var d = 0; d < files.length; d++) { this.downloadBlob(files[d].blob, files[d].name); }
+        global.MV.ui.setInfo('已逐个下载 ' + files.length + ' 个文件（浏览器下载目录）');
+        return true;
     };
 
     /* 导出当前选中图层；fmt: raw / stl / obj / csv / xyz */
@@ -3913,13 +4272,20 @@
              * 看起来像"快捷键没反应"。
              *
              * 只在「没拖动过的单击」时做，避免旋转视角时不停 raycast。 */
-            if (still && self.rayPick && self.selectLayer)
+            if (still && self.selectLayer)
             {
-                var hitSel = self.rayPick(d.sx, d.sy);
-                if (hitSel && hitSel.layer &&
-                    (!self.getSelected || self.getSelected() !== hitSel.layer))
+                var hitSel = self.rayPick ? self.rayPick(d.sx, d.sy) : null;
+                var hitLayer = hitSel && hitSel.layer;
+                /* 点云用十字形判定，点在点之间的空白处不会命中；
+                 * 这种情形退回到「bbox 屏幕投影」宽松判定，
+                 * 保证用户点哪块数据就选中哪一层。 */
+                if (!hitLayer && self.pickLayerLoose)
                 {
-                    self.selectLayer(hitSel.layer.id);
+                    hitLayer = self.pickLayerLoose(d.sx, d.sy);
+                }
+                if (hitLayer && (!self.getSelected || self.getSelected() !== hitLayer))
+                {
+                    self.selectLayer(hitLayer.id);
                 }
             }
             var wantPick = (e.ctrlKey || self.pickMode) && still && !self.suppressPick;

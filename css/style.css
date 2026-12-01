@@ -365,6 +365,10 @@ button.danger-btn:hover {
     background: var(--bg-soft);
     border-color: var(--line);
 }
+/* 多选态：左侧强调条，与单选底色叠加，一眼看出哪些层会参与批量导出 */
+.tree-item.multi-selected {
+    box-shadow: inset 2px 0 0 var(--accent);
+}
 
 .tree-item .dot {
     width: 9px;
@@ -662,8 +666,8 @@ button.mini {
     left: 50%;
     top: 0;
     bottom: 0;
-    width: 2px;
-    margin-left: -1px;          /* 宽度变了，重新居中 */
+    width: 4px;
+    margin-left: -2px;          /* 宽度变了，重新居中 */
     background: var(--split);
     box-shadow: 0 0 6px var(--split-glow);
     pointer-events: auto;       /* 可拖动 */
@@ -1918,6 +1922,19 @@ button.danger:hover {
     line-height: 1.6;
     color: var(--dim);
 }
+
+/* 文件夹导入类型选择行 */
+.type-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    font-size: 12px;
+    color: var(--text);
+    cursor: pointer;
+}
+.type-row input[type="checkbox"] { cursor: pointer; }
+#type-all { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 8px; }
 
 .mem-est {
     font-size: 11px;
@@ -3791,14 +3808,32 @@ html.theme-light #topbar {
     box-shadow: inset 2px 0 0 var(--accent);
 }
 
-/* ---- 双视图分隔线：常驻用中性分隔色（清晰但不抢模型），交互时才变强调蓝 ---- */
+/* ---- 双视图分隔线 ----
+ * 画布是深色 #0d1117 / 浅色 #eef1f5，分隔线必须同时：
+ *   ① 本身与画布有足够亮度差；② 两侧有反向描边形成"嵌缝"立体感。
+ * 用三明治渐变（暗边 → 实色 → 亮边）代替旧版单一颜色 + 半透明白/黑描边：
+ * 旧版浅色下白描边叠在中灰上几乎融进背景，深色下也不够跳。
+ * 两侧各 1px 描边 + 中间 2px 实色，总宽仍 4px（原 2px+伪元素命中区）。 */
 #split-line {
-    background: var(--divider-strong);
-    box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.22);
+    background: linear-gradient(to right,
+        rgba(0, 0, 0, 0.55) 0,
+        rgba(0, 0, 0, 0.55) 1px,
+        #8496a8 1px,
+        #8496a8 3px,
+        rgba(0, 0, 0, 0.55) 3px,
+        rgba(0, 0, 0, 0.55) 4px);
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.45);
 }
 
 html.theme-light #split-line {
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55);
+    background: linear-gradient(to right,
+        rgba(255, 255, 255, 0.95) 0,
+        rgba(255, 255, 255, 0.95) 1px,
+        #4a5b6b 1px,
+        #4a5b6b 3px,
+        rgba(255, 255, 255, 0.95) 3px,
+        rgba(255, 255, 255, 0.95) 4px);
+    box-shadow: 0 1px 4px rgba(23, 35, 48, 0.28);
 }
 
 #split-line:hover,
