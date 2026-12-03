@@ -1721,7 +1721,7 @@
         global.setTimeout(pumpPrewireSync, 0);
     };
 
-    /* 线框：为每个三角形生成 3 条边索引（全部面，不做抽稀） */
+    /* 线框：上传拓扑去重后的边索引，全部面、不抽稀。 */
     Renderer.prototype.ensureWire = function (layer)
     {
         var g = layer.gpu;
@@ -2111,13 +2111,16 @@
         var vptPx = (Math.max(4, (layer.pointSize || 3) + 1.5))
             * (ctx.dpr || 1) * ctx.settings.pointScale;
         gl.uniform1f(this.pointU.uPointSize, Math.min(vptPx, VERT_MAX_PX * (ctx.dpr || 1)));
+        /* 网格顶点与面片同深度，正面看会被面片挡住；轻微前移即可。 */
+        var meshBias = (layer.data && layer.data.kind === 'mesh') ? 0.00035 : 0;
         /* 预览态（配准过程中 layer.previewMat 存在）必须往前顶一点点。
          *
          * 两片点云对齐后几乎完全重合，深度值相同；参考先画并写了深度，
          * 目标后画时由于多乘了一个 uModel，浮点上略「远」，LEQUAL 判定失败 ——
          * 实测：预览期间目标只剩 8~10 个像素，肉眼就是「目标没了」。
          * 0.0006 与线框用的 0.0008 同量级，视觉上看不出位移。 */
-        gl.uniform1f(this.pointU.uDepthBias, layer.previewMat ? 0.0006 : 0.0);
+        gl.uniform1f(this.pointU.uDepthBias,
+            meshBias + (layer.previewMat ? 0.0006 : 0));
         gl.uniform1i(this.pointU.uColorMode, 0);
         gl.uniform3f(this.pointU.uColor, vc[0], vc[1], vc[2]);
         gl.uniform1f(this.pointU.uZMin, layer.data.bbox.min[2]);

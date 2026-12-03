@@ -165,6 +165,8 @@
      * 单键给高频且非破坏性的动作；破坏性动作加修饰键 */
     var KEYS = [
         { k: 'f', g: '视图', label: '适应视图', run: function (a) { a.fitAll(); } },
+        { k: 'l', g: '视图', label: '锁定 / 解锁视角',
+            run: function (a) { a.setUserViewLock(!a.userViewLocked); } },
         { k: '1', g: '视图', label: '单窗', run: function (a) { a.setSingleView(true); } },
         { k: '2', g: '视图', label: '双窗', run: function (a) { a.setSingleView(false); } },
         { k: '0', g: '视图', label: '视角回正', run: function () { click('btn-reset-view'); } },
@@ -931,7 +933,11 @@
         }
         if (this.cubeCanvas)
         {
-            this.cubeCanvas.addEventListener('click', function (ev) { self.hitAxisCube(ev); });
+            this.cubeCanvas.addEventListener('click', function (ev)
+            {
+                if (self.notifyViewLocked('视角立方体')) { return; }
+                self.hitAxisCube(ev);
+            });
         this.cubeCanvas.addEventListener('mousemove', function (ev)
         {
             var cv = self.cubeCanvas;
@@ -1554,9 +1560,10 @@
             var id = 'parse_' + (++preprocessReqId);
             parsePending[id] = { done: resolve, onProgress: onProgress };
             var v = (global.MV.config && global.MV.config.version) || '';
-            /* 只有 STL 是非索引格式（三角形直接存 3 个顶点坐标），需要焊接；
-            * OBJ/PLY/OFF/glTF 解析器都保留顶点索引（indexed），不经过这里。 */
-            var weld = !!(opts && opts.format && String(opts.format).indexOf('STL') === 0);
+            /* opts.format 是解析完成后才有的，URL/拖放导入时为 undefined；
+             * 直接按扩展名判 STL，避免焊接标志漏传。OBJ/PLY/OFF/glTF 本来就有索引。 */
+            var weld = !!(opts && opts.format && String(opts.format).indexOf('STL') === 0) ||
+                /\.stl$/i.test((file && file.name) || '');
             try
             {
                 W.postMessage({
@@ -1578,8 +1585,12 @@
 
     App.prototype.preprocessMesh = function (data)
     {
-        if (!data || data.kind !== 'mesh' || !data.positions ||
-            data.uniqVerts !== undefined)
+        /* 旧 worker 解析路径可能留下 uniqVerts=角点、vertCount=唯一顶点的坏组合；
+         * 三者不一致时必须重做焊接，不能只看字段是否存在。 */
+        var uv = data && data.uniqVerts;
+        var uvOk = !!uv && data.vertCount != null &&
+            uv.length === data.vertCount * 3 && !!data.remap;
+        if (!data || data.kind !== 'mesh' || !data.positions || uvOk)
         {
             return Promise.resolve(false);
         }
@@ -1703,7 +1714,9 @@
     {
         // 树里要立即显示「点数量」：在导入时就统计一次唯一顶点数（焊接结果与它一致）
         // 网格只分析一次：顶点数 / 包围盒 / 去重顶点集，后续（树显示、顶点云拷贝）全部复用
-        if (data.kind === 'mesh' && data.positions && data.uniqVerts === undefined)
+        var uvOkLayer = !!data.uniqVerts && data.vertCount != null &&
+            data.uniqVerts.length === data.vertCount * 3 && !!data.remap;
+        if (data.kind === 'mesh' && data.positions && !uvOkLayer)
         {
             if (data.indexed && data.indices && data.vertCount)
             {
@@ -2569,6 +2582,7 @@
 
     App.prototype.fitAll = function ()
     {
+        if (this.notifyViewLocked('适应视图')) { return; }
         /* 相机同步时两个视图共用同一个相机对象，「分别 fit」等于互相覆盖
          * （后执行的赢），所以并集只 fit 一次；关掉同步后各自独立，才分开 fit。 */
         if (this.settings.syncCam || this.settings.singleView)
@@ -2738,6 +2752,7 @@
     /* 切换到某个命名视角 */
     App.prototype.switchToView = function (id)
     {
+        if (this.notifyViewLocked('切换视角')) { return; }
         var store = this.getViewList();
         var item = null;
         for (var i = 0; i < store.list.length; i++)
@@ -3505,13 +3520,15 @@
     /* ============ 视口 HUD：DOM/CSS 单一事实源 ============
      * 样式只从 computed style 读取一次并缓存；截图 = WebGL + HUD。 */
     var HUD_BOX_KEYS = [
-        'opacity', 'backgroundColor', 'backgroundImage', 'boxShadow',
-        'borderTopWidth', 'borderTopColor', 'borderRightWidth', 'borderRightColor',
-        'borderBottomWidth', 'borderBottomColor', 'borderLeftWidth', 'borderLeftColor',
+        'opacity', 'backgroundColor', 'backgroundImage', 'boxShadow', 'backdropFilter',
+        'borderTopWidth', 'borderTopColor', 'borderTopStyle',
+        'borderRightWidth', 'borderRightColor', 'borderRightStyle',
+        'borderBottomWidth', 'borderBottomColor', 'borderBottomStyle',
+        'borderLeftWidth', 'borderLeftColor', 'borderLeftStyle',
         'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'
     ];
     var HUD_STYLE_KEYS = HUD_BOX_KEYS.concat([
-        'display', 'visibility', 'overflowX', 'overflowY',
+        'display', 'visibility', 'overflowX', 'overflowY', 'zIndex',
         'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
         'color', 'fontStyle', 'fontVariant', 'fontWeight', 'fontSize', 'lineHeight', 'fontFamily',
         'letterSpacing', 'textTransform', 'textAlign', 'textOverflow', 'whiteSpace', 'textShadow',
@@ -3528,9 +3545,32 @@
         if (v === null || v === undefined) { return null; }
         var s = String(v).trim();
         if (!s || s === 'auto' || s === 'normal' || s === 'none') { return null; }
+        /* 伪元素常用 calc(100% + 3px)，旧拾取标记的圆点就靠它指回锚点。 */
+        var calc = /^calc\((.*)\)$/.exec(s);
+        if (calc)
+        {
+            var terms = calc[1].trim().match(/[+-]?[^+-]+/g) || [];
+            var total = 0, got = false;
+            for (var i = 0; i < terms.length; i++)
+            {
+                var t = terms[i].trim();
+                if (!t) { continue; }
+                var sign = 1;
+                if (t.charAt(0) === '+' || t.charAt(0) === '-')
+                {
+                    sign = t.charAt(0) === '-' ? -1 : 1;
+                    t = t.slice(1).trim();
+                }
+                var n = hudCssLen(t, base);
+                if (n === null) { return null; }
+                total += sign * n;
+                got = true;
+            }
+            return got ? total : null;
+        }
         if (s.charAt(s.length - 1) === '%') { return parseFloat(s) * base / 100; }
-        var n = parseFloat(s);
-        return isFinite(n) ? n : null;
+        var px = parseFloat(s);
+        return isFinite(px) ? px : null;
     }
 
     function hudSplitTop(str, sep)
@@ -3592,20 +3632,54 @@
         var a = horizontal ? r.x : r.y;
         var b = horizontal ? r.x + r.w : r.y + r.h;
         if (reverse) { var t = a; a = b; b = t; }
-        var stops = [], prev = 0;
+        var stops = [];
         for (var i = 0; i < parts.length; i++)
         {
             var c = hudTakeColor(parts[i]);
             if (!c.color) { continue; }
             var pm = /(-?(?:\d+\.?\d*|\.\d+))(px|%)?/.exec(c.rest);
-            var pos = prev;
+            var pos = null;
             if (pm) { pos = pm[2] === '%' ? parseFloat(pm[1]) * len / 100 : parseFloat(pm[1]); }
-            if (!isFinite(pos)) { pos = prev; }
-            if (pos < prev) { pos = prev; }
-            stops.push({ color: c.color, at: len > 0 ? pos / len : 0 });
-            prev = pos;
+            /* 没写位置的比例 stops 按 CSS 规则分布：之前一律压到 prev，
+             * 多 stop 渐变全部挤在 0 —— 画出来是纯色，进度条渐变就这么丢的 */
+            stops.push({ color: c.color, at: isFinite(pos) && pos !== null ?
+                (len > 0 ? pos / len : 0) : null });
         }
         if (stops.length < 2) { return null; }
+        /* 补齐缺省位置：首缺省=0，尾缺省=1，中间在相邻显式 stop 间均匀分布 */
+        var nS = stops.length, si;
+        var firstX = -1, lastX = -1;
+        for (si = 0; si < nS; si++)
+        {
+            if (stops[si].at !== null)
+            {
+                if (firstX < 0) { firstX = si; }
+                lastX = si;
+            }
+        }
+        if (firstX < 0)
+        {
+            for (si = 0; si < nS; si++) { stops[si].at = si / (nS - 1); }
+        }
+        else
+        {
+            for (si = 0; si < firstX; si++) { stops[si].at = 0; }
+            for (si = nS - 1; si > lastX; si--) { stops[si].at = 1; }
+            var anchor = firstX;
+            for (si = firstX + 1; si <= lastX; si++)
+            {
+                if (stops[si].at !== null)
+                {
+                    var span = si - anchor;
+                    for (var k2 = 1; k2 < span; k2++)
+                    {
+                        stops[anchor + k2].at = stops[anchor].at +
+                            (stops[si].at - stops[anchor].at) * k2 / span;
+                    }
+                    anchor = si;
+                }
+            }
+        }
         return { x0: horizontal ? a : r.x, y0: horizontal ? r.y : a,
             x1: horizontal ? b : r.x, y1: horizontal ? r.y : b, stops: stops };
     }
@@ -3716,7 +3790,25 @@
         if (!a || !b) { return null; }
         var x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
         var x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
-        return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
+        if (!(x1 > x0 && y1 > y0)) { return null; }
+        /* 嵌套裁剪取更小的圆角，保持圆角容器的圆头裁剪语义 */
+        return { x: x0, y: y0, w: x1 - x0, h: y1 - y0,
+            rad: Math.min(a.rad || 0, b.rad || 0) || 0 };
+    }
+
+    /* 应用裁剪：带圆角的 clip（圆角容器）用圆角路径，普通 clip 用矩形 */
+    function hudApplyClip(g, clip)
+    {
+        g.beginPath();
+        if (clip && clip.rad > 0)
+        {
+            hudPathRoundRect(g, clip, Math.min(clip.rad, clip.w / 2, clip.h / 2));
+        }
+        else if (clip)
+        {
+            g.rect(clip.x, clip.y, clip.w, clip.h);
+        }
+        g.clip();
     }
 
     function hudHit(a, b)
@@ -3768,7 +3860,7 @@
                 g.shadowBlur = sh.blur / 2;
                 g.shadowOffsetX = sh.x;
                 g.shadowOffsetY = sh.y;
-                g.fillStyle = '#000';
+                g.fillStyle = sh.color;
                 hudPathRoundRect(g, r, rad);
                 g.fill();
             }
@@ -3783,22 +3875,43 @@
         }
     }
 
+    /* inset 阴影必须在底色之上画：旧 .pick-mark 的 1px 内高光就是这种写法。 */
+    function hudDrawInsetShadow(g, r, shadows, rad)
+    {
+        if (!shadows || !shadows.length) { return; }
+        for (var i = 0; i < shadows.length; i++)
+        {
+            var sh = shadows[i];
+            if (!sh.inset || !sh.color) { continue; }
+            var w = Math.max(1, sh.spread || sh.blur || 1);
+            g.save();
+            g.strokeStyle = sh.color;
+            g.lineWidth = w;
+            hudPathRoundRect(g, { x: r.x + w / 2, y: r.y + w / 2,
+                w: Math.max(0, r.w - w), h: Math.max(0, r.h - w) },
+                Math.max(0, rad - w / 2));
+            g.stroke();
+            g.restore();
+        }
+    }
+
     function hudDrawBorders(g, r, s, rad)
     {
         var sides = ['Top', 'Right', 'Bottom', 'Left'];
-        var ws = [], cs = [];
+        var ws = [], cs = [], ss = [];
         for (var i = 0; i < sides.length; i++)
         {
             var k = sides[i];
             ws.push(parseFloat(s['border' + k + 'Width']) || 0);
             cs.push(s['border' + k + 'Color'] || s.color || '#000');
+            ss.push(s['border' + k + 'Style'] || 'solid');
         }
         /* 圆角元素用描边而不是四条直角矩形，否则胶囊边框会把背景方角化，
          * 看起来像在文字外又套了一个矩形框。 */
         var uniform = rad > 0 && ws[0] > 0;
         for (var u = 1; u < 4; u++)
         {
-            if (ws[u] !== ws[0] || cs[u] !== cs[0]) { uniform = false; }
+            if (ws[u] !== ws[0] || cs[u] !== cs[0] || ss[u] !== ss[0]) { uniform = false; }
         }
         if (uniform)
         {
@@ -3806,6 +3919,12 @@
             g.save();
             g.strokeStyle = cs[0];
             g.lineWidth = w;
+            if (ss[0] === 'dashed') { g.setLineDash([w * 3, w * 3]); }
+            else if (ss[0] === 'dotted')
+            {
+                g.setLineDash([w, w]);
+                g.lineCap = 'round';
+            }
             hudPathRoundRect(g, { x: r.x + w / 2, y: r.y + w / 2,
                 w: Math.max(0, r.w - w), h: Math.max(0, r.h - w) },
                 Math.max(0, rad - w / 2));
@@ -3817,16 +3936,21 @@
         {
             if (ws[j] <= 0) { continue; }
             g.fillStyle = cs[j];
-            if (j === 0) { g.fillRect(r.x, r.y, r.w, ws[j]); }
-            else if (j === 2) { g.fillRect(r.x, r.y + r.h - ws[j], r.w, ws[j]); }
-            else if (j === 3) { g.fillRect(r.x, r.y, ws[j], r.h); }
-            else { g.fillRect(r.x + r.w - ws[j], r.y, ws[j], r.h); }
+            /* 边框像素对齐：浏览器把 1px 边框吸附到设备像素，canvas fillRect
+             * 落在分数坐标上就糊成 2px（比例尺 U 形刻度线发粗的根因） */
+            var x0 = Math.round(r.x), y0 = Math.round(r.y);
+            var x1 = Math.round(r.x + r.w), y1 = Math.round(r.y + r.h);
+            if (j === 0) { g.fillRect(x0, y0, x1 - x0, ws[j]); }
+            else if (j === 2) { g.fillRect(x0, y1 - ws[j], x1 - x0, ws[j]); }
+            else if (j === 3) { g.fillRect(x0, y0, ws[j], y1 - y0); }
+            else { g.fillRect(x1 - ws[j], y0, ws[j], y1 - y0); }
         }
     }
 
-    function hudEllipsis(g, text, x, y, maxW)
+    function hudEllipsis(g, text, x, y, maxW, paint)
     {
-        if (g.measureText(text).width <= maxW) { g.fillText(text, x, y); return; }
+        paint = paint || function (t, tx, ty) { g.fillText(t, tx, ty); };
+        if (g.measureText(text).width <= maxW) { paint(text, x, y); return; }
         var lo = 0, hi = text.length;
         while (lo < hi)
         {
@@ -3834,7 +3958,7 @@
             if (g.measureText(text.slice(0, mid) + '…').width <= maxW) { lo = mid; }
             else { hi = mid - 1; }
         }
-        g.fillText(text.slice(0, lo) + '…', x, y);
+        paint(text.slice(0, lo) + '…', x, y);
     }
 
     function hudDrawText(g, r, s, text, tag)
@@ -3844,37 +3968,74 @@
         if (s.textTransform === 'uppercase') { text = text.toUpperCase(); }
         else if (s.textTransform === 'lowercase') { text = text.toLowerCase(); }
         var fs = parseFloat(s.fontSize) || 11;
-        var lh = parseFloat(s.lineHeight) || fs * 1.4;
         var font = [s.fontStyle, s.fontVariant, s.fontWeight, fs + 'px', s.fontFamily]
             .filter(function (v) { return v && v !== 'normal'; }).join(' ');
         g.font = font || (fs + 'px sans-serif');
         g.fillStyle = s.color || '#000';
+        /* 字面加粗补偿：DOM 用 ClearType 亚像素渲染，笔画观感比 canvas 灰度 AA
+         * 粗一档（11px 中文尤其明显）。用同色 0.4px 级描边把字面加厚，两套显示
+         * 观感一致；描边极细，不会出现轮廓晕圈 */
+        /* 标定钩子（自动搜索用，生产默认 null）：全局文字平移/加粗微调 */
+        var cal = (global.MV && global.MV.app && global.MV.app._hudTextCal) || null;
+        var thicken = Math.min(0.5, fs * 0.012);
+        if (cal && cal.thicken != null) { thicken = cal.thicken; }
+        if (thicken > 0.15)
+        {
+            g.strokeStyle = g.fillStyle;
+            g.lineWidth = thicken;
+            g.lineJoin = 'round';
+            g.lineCap = 'round';
+        }
+        var paint = function (t, tx, ty)
+        {
+            g.fillText(t, tx, ty);
+            if (thicken > 0.15) { g.strokeText(t, tx, ty); }
+        };
         var pl = parseFloat(s.paddingLeft) || 0, pr = parseFloat(s.paddingRight) || 0;
         var pt = parseFloat(s.paddingTop) || 0;
         var pb = parseFloat(s.paddingBottom) || 0;
         if (s.textAlign === 'center') { g.textAlign = 'center'; }
         else if (s.textAlign === 'right' || s.textAlign === 'end') { g.textAlign = 'right'; }
         else { g.textAlign = 'left'; }
-        var tx = g.textAlign === 'center' ? r.x + r.w / 2
-            : g.textAlign === 'right' ? r.x + r.w - pr : r.x + pl;
+        var calShift = cal;
+        var tx = (g.textAlign === 'center' ? r.x + r.w / 2
+            : g.textAlign === 'right' ? r.x + r.w - pr : r.x + pl) + (calShift ? (calShift.dx || 0) : 0);
         var flexCenter = (s.display === 'flex' || s.display === 'inline-flex') &&
             s.alignItems === 'center';
         var btnCenter = /^(BUTTON|INPUT)$/i.test(tag || '');   // 按钮 CSS 有固定 line-height，不能拿它判居中
-        /* 单行文本统一视觉居中：用 textBaseline='middle' + 内容区中心。
-         * 旧版固定 'top' 并用 line-height 估算偏移，line-height 通常大于字形高度，
-         * 导致角标/按钮/拖拽提示文字整体偏下，视觉上"没居中"。 */
         var singleLine = s.whiteSpace === 'nowrap' || s.textOverflow === 'ellipsis' ||
             flexCenter || btnCenter;
+        /* 单行文本基线：用字体度量复刻 CSS 行盒居中 ——
+         * textBaseline='middle' 的 em 盒中点与 CSS 的
+         * 「(行盒高 - ascent - descent)/2 + ascent」基线公式相差约 1px，
+         * 11px 中文下就是角标/进度条文字整体偏移的来源。 */
+        var m0 = g.measureText('Mg03');
+        var asc = m0.fontBoundingBoxAscent, desc = m0.fontBoundingBoxDescent;
+        var hasMetrics = isFinite(asc) && isFinite(desc) && (asc + desc) > 0;
+        var lh = parseFloat(s.lineHeight);
+        if (!isFinite(lh)) { lh = hasMetrics ? asc + desc : fs * 1.4; }
+        var contentH = Math.max(0, r.h - pt - pb);
+        var calY=(calShift?(calShift.dy||0):0);
         var ty;
         if (singleLine)
         {
-            g.textBaseline = 'middle';
-            ty = r.y + pt + Math.max(0, (r.h - pt - pb) / 2);
+            g.textBaseline = 'alphabetic';
+            /* 单行行盒在内容区垂直居中（flex 居中 / 按钮特判同口径） */
+            if (hasMetrics)
+            {
+                ty = r.y + pt + (contentH - (asc + desc)) / 2 + asc + calY;
+            }
+            else
+            {
+                g.textBaseline = 'middle';
+                ty = r.y + pt + contentH / 2 + calY;
+            }
         }
         else
         {
-            g.textBaseline = 'top';
-            ty = r.y + pt;
+            g.textBaseline = 'alphabetic';
+            /* 普通块级：行盒从顶部排，半行距 = (line-height - 字体高) / 2 */
+            ty = r.y + pt + (lh - (asc + desc)) / 2 + asc + calY;
         }
         var avail = Math.max(0, r.w - pl - pr);
         var sh = hudParseBoxShadow(s.textShadow);
@@ -3892,27 +4053,41 @@
             g.letterSpacing = s.letterSpacing;
         }
         /* nowrap 只表示不换行；只有 text-overflow:ellipsis 才允许省略号。
-         * 之前把 nowrap 一概省略，子像素字宽差就把 P9 画成了 …。 */
+         * 旧拾取窗的 pre-line 文本必须逐行画，不能把 \n 当一个字符量宽。 */
         var ellipsis = s.textOverflow === 'ellipsis';
-        var nowrap = s.whiteSpace === 'nowrap' || ellipsis || btnCenter;
-        if (ellipsis) { hudEllipsis(g, text, tx, ty, avail); }
-        else if (nowrap) { g.fillText(text, tx, ty); }
-        else if (avail > 0 && g.measureText(text).width > avail)
+        var ws = s.whiteSpace || '';
+        var nowrap = ws === 'nowrap' || ellipsis || btnCenter;
+        var pre = ws === 'pre' || ws === 'pre-wrap' || ws === 'pre-line';
+        var lines = pre ? String(text).split(/\r?\n/) : [text];
+        if (ws === 'pre-line')
         {
-            var line = '', yy = ty;
-            for (var ci = 0; ci < text.length; ci++)
+            for (var li = 0; li < lines.length; li++)
             {
-                var test = line + text.charAt(ci);
+                lines[li] = lines[li].replace(/[\t ]+/g, ' ');
+            }
+        }
+        for (var lj = 0; lj < lines.length; lj++)
+        {
+            var yy = ty + lj * lh, lineText = lines[lj];
+            if (ellipsis) { hudEllipsis(g, lineText, tx, yy, avail, paint); continue; }
+            if (nowrap || ws === 'pre' || !(avail > 0) || g.measureText(lineText).width <= avail)
+            {
+                paint(lineText, tx, yy);
+                continue;
+            }
+            var line = '', cy = yy;
+            for (var ci = 0; ci < lineText.length; ci++)
+            {
+                var test = line + lineText.charAt(ci);
                 if (g.measureText(test).width > avail && line)
                 {
-                    g.fillText(line, tx, yy);
-                    line = text.charAt(ci); yy += lh;
+                    paint(line, tx, cy);
+                    line = lineText.charAt(ci); cy += lh;
                 }
                 else { line = test; }
             }
-            if (line) { g.fillText(line, tx, yy); }
+            if (line) { paint(line, tx, cy); }
         }
-        else { g.fillText(text, tx, ty); }
         if (saved) { g.restore(); }
     }
 
@@ -3992,7 +4167,7 @@
         if (!r || !svg || !(svg.vb.w > 0) || !(svg.vb.h > 0)) { return; }
         g.save();
         g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        if (op.clip) { hudApplyClip(g, op.clip); }
         var sx = r.w / svg.vb.w, sy = r.h / svg.vb.h;
         g.translate(r.x - svg.vb.x * sx, r.y - svg.vb.y * sy);
         g.scale(sx, sy);
@@ -4042,15 +4217,39 @@
         g.restore();
     }
 
+    /* 旧 .pick-mark 用 backdrop-filter 做玻璃底；HUD 是独立 canvas，
+     * 只能从 WebGL 底图取同一区域，滤镜后再让半透明底色叠上去。 */
+    function hudDrawBackdrop(g, r, s, rad)
+    {
+        var filter = s.backdropFilter || '';
+        if (!filter || filter === 'none' || !('filter' in g)) { return; }
+        var gl = document.getElementById('gl');
+        if (!gl || !gl.width || !gl.height) { return; }
+        var app = global.MV && global.MV.app;
+        var dpr = (app && app.dpr) || 1;
+        var sx = Math.max(0, Math.round(r.x * dpr)), sy = Math.max(0, Math.round(r.y * dpr));
+        var sw = Math.min(gl.width - sx, Math.round(r.w * dpr));
+        var sh = Math.min(gl.height - sy, Math.round(r.h * dpr));
+        if (sw <= 0 || sh <= 0) { return; }
+        g.save();
+        hudPathRoundRect(g, r, rad);
+        g.clip();
+        g.filter = filter;
+        g.drawImage(gl, sx, sy, sw, sh, r.x, r.y, r.w, r.h);
+        g.restore();
+    }
+
     function hudDrawNode(g, op)
     {
         var r = op.rect, s = op.s;
         if (!r || !s) { return; }
         g.save();
         g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        if (op.clip) { hudApplyClip(g, op.clip); }
         var rad = hudRadius(s, r);
-        hudDrawShadow(g, r, hudParseBoxShadow(s.boxShadow), rad);
+        var shadows = hudParseBoxShadow(s.boxShadow);
+        hudDrawShadow(g, r, shadows, rad);
+        hudDrawBackdrop(g, r, s, rad);
         if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
             s.backgroundColor !== 'transparent')
         {
@@ -4070,6 +4269,7 @@
             hudPathRoundRect(g, r, rad);
             g.fill();
         }
+        hudDrawInsetShadow(g, r, shadows, rad);
         hudDrawBorders(g, r, s, rad);
         hudDrawText(g, r, s, op.text, op.tag);
         g.restore();
@@ -4079,7 +4279,7 @@
     {
         g.save();
         g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        if (op.clip) { hudApplyClip(g, op.clip); }
         g.drawImage(op.el, op.rect.x, op.rect.y, op.rect.w, op.rect.h);
         g.restore();
     }
@@ -4088,7 +4288,7 @@
     {
         g.save();
         g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        if (op.clip) { hudApplyClip(g, op.clip); }
         g.fillStyle = op.track;
         g.fillRect(op.rect.x, op.rect.y, op.rect.w, op.rect.h);
         g.fillStyle = op.thumbColor;
@@ -4097,6 +4297,24 @@
         else { g.rect(op.thumbRect.x, op.thumbRect.y, op.thumbRect.w, op.thumbRect.h); }
         g.fill();
         g.restore();
+    }
+
+    function hudRootZ(el)
+    {
+        try
+        {
+            var z = parseInt(global.getComputedStyle(el).zIndex, 10);
+            return isFinite(z) ? z : 0;
+        }
+        catch (e) { return 0; }
+    }
+
+    function hudRootOrder(a, b)
+    {
+        var za = hudRootZ(a), zb = hudRootZ(b);
+        if (za !== zb) { return za - zb; }
+        if (a === b) { return 0; }
+        return (a.compareDocumentPosition(b) & 4) ? -1 : 1;
     }
 
     /* 从缓存快照生成显示列表，按 key 差分后只刷变化区域。 */
@@ -4123,20 +4341,16 @@
         var g = hud.getContext('2d');
         g.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+        /* 视口覆盖层以 DOM 子节点为准，动态创建的标记层和配准表也会被收集；
+         * z-index 决定遮挡顺序，同层级再按 DOM 顺序，和 CSS 叠放一致。 */
         var roots = [];
-        if (!this.settings.singleView) { roots.push(document.getElementById('split-line')); }
-        ['tag-left', 'tag-right', 'scale-hud-0', 'scale-hud-1',
-         'scale-px-0', 'scale-px-1', 'axis-cube', 'sf-hist',
-         'drop-hint', 'drop-zone-a', 'drop-zone-b'].forEach(function (id)
+        for (var ri = 0; ri < area.children.length; ri++)
         {
-            roots.push(document.getElementById(id));
-        });
-        var marks = area.querySelectorAll('.pick-mark');
-        for (var mi = 0; mi < marks.length; mi++) { roots.push(marks[mi]); }
-        ['pickbar', 'sfbar', 'seg-bar', 'pick-table', 'help', 'progress'].forEach(function (id)
-        {
-            roots.push(document.getElementById(id));
-        });
+            var child = area.children[ri];
+            if (child.id === 'gl' || child.id === 'hud' || child.id === 'seg-overlay') { continue; }
+            roots.push(child);
+        }
+        roots.sort(hudRootOrder);
         var ops = [];
         for (var ri = 0; ri < roots.length; ri++)
         {
@@ -4277,10 +4491,22 @@
             thumbCs = global.getComputedStyle(el, '::-webkit-scrollbar-thumb');
         }
         catch (e) { /* 伪元素不支持时退回继承色 */ }
+        /* Chrome 不支持读取 ::-webkit-scrollbar-* 的 computed style，
+         * 回退到主题变量，不能拿正文文字色当滑块（会得到一条亮白滚动条）。 */
+        var themeTrack = '', themeThumb = '';
+        try
+        {
+            var rootCs = global.getComputedStyle(document.documentElement);
+            themeTrack = rootCs.getPropertyValue('--bg-deep').trim();
+            themeThumb = rootCs.getPropertyValue('--line').trim();
+        }
+        catch (e) { /* 变量读不到就保留下面的兜底色 */ }
         var trackColor = trackCs && trackCs.backgroundColor &&
-            trackCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? trackCs.backgroundColor : 'rgba(0,0,0,.08)';
+            trackCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? trackCs.backgroundColor :
+            (themeTrack || 'rgba(0,0,0,.08)');
         var thumbColor = thumbCs && thumbCs.backgroundColor &&
-            thumbCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? thumbCs.backgroundColor : (snap.s.color || '#888');
+            thumbCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? thumbCs.backgroundColor :
+            (themeThumb || snap.s.color || '#888');
         var box = clip ? hudIntersect(track, clip) : track;
         if (!box) { return; }
         out.push({ key: snap.key + '::scroll', kind: 'scroll', rect: track,
@@ -4302,7 +4528,16 @@
             var br = parseFloat(s.borderRightWidth) || 0, bb = parseFloat(s.borderBottomWidth) || 0;
             var inner = { x: r.x + bl, y: r.y + bt,
                 w: Math.max(0, r.w - bl - br), h: Math.max(0, r.h - bt - bb) };
-            clip = clip ? hudIntersect(clip, inner) : inner;
+            var clipped = clip ? hudIntersect(clip, inner) : inner;
+            /* 元素自身 overflow 与祖先 clip 完全不相交（滚动后移到可视区外）：
+             * 必须直接跳过整棵子树。旧代码把 null 当成"没有 clip"继续递归，
+             * 导致滚出面板的文字反而无裁剪地画在面板外。 */
+            if (!clipped) { return; }
+            /* 圆角容器（如 .pg-bar 圆角 3px 内裹渐变填充条）：clip 带上圆角，
+             * 绘制时用圆角路径裁剪 —— 否则子元素画成直角，圆头/容器底色丢失 */
+            var rad = hudRadius(s, inner);
+            if (rad > 0) { clipped.rad = Math.min(rad, clipped.w / 2, clipped.h / 2); }
+            clip = clipped;
         }
         var opA = parseFloat(s.opacity);
         var alpha = (ctx.alpha == null ? 1 : ctx.alpha) * (isFinite(opA) ? opA : 1);
@@ -4384,6 +4619,24 @@
                 }
             }
             if (t.nodeType === 1) { this.hudInvalidateSubtree(t); }
+            /* 子树内容变化会改变【祖先】的布局（rect/滚动高度）：
+             * 典型如选点表 tbody.innerHTML 替换后，.pick-table-body 的高度变了，
+             * 但它没有自己的 mutation —— 旧的 rect 快照残留，收集时用旧矩形做裁剪，
+             * 新增的行被整批裁掉（弹窗只剩前几行 + 底栏悬空）。这里把祖先链的
+             * 自身快照一并失效（只删快照不递归，代价是链长级别的）。 */
+            var up = t.parentNode;
+            var areaEl = document.getElementById('view-area');
+            while (up && up !== areaEl && up !== document.documentElement && up !== document.body)
+            {
+                var ub = up.__hudKey;
+                if (ub && this._hudSnap)
+                {
+                    delete this._hudSnap[ub];
+                    delete this._hudSnap[ub + '::before'];
+                    delete this._hudSnap[ub + '::after'];
+                }
+                up = up.parentNode;
+            }
         }
         if (full) { this._hudCacheDirty = true; }
         if (!noSchedule) { this.scheduleHud(); }
@@ -4768,6 +5021,7 @@
     /* 恢复默认朝向（回到初始的斜 45° 俯视） */
     App.prototype.resetView = function ()
     {
+        if (this.notifyViewLocked('视角回正')) { return; }
         var vi = this.settings.singleView ? 0 : (this.lastActiveView >= 0 ? this.lastActiveView : 0);
         var cams = this.settings.syncCam ? [this.views[0].camera] : [this.views[vi].camera];
         for (var i = 0; i < cams.length; i++)
@@ -5059,10 +5313,8 @@
              * 比例尺贴**右下**，像素尺寸贴**左下**。 */
             var barLeft = Math.round((r.x + r.w) / dpr - 14);
             var barTop = Math.round((r.y + r.h) / dpr - 14);
-            /* 像素尺寸放在视角立方体**正下方**：左视口左对齐立方体(left:12,bottom:34)，
-             * 右视口仍贴左下角。立方体上移后下方有 34px 空间容纳这行文字。 */
-            var pxLeft = Math.round(r.x / dpr + 12);
-            var pxTop = Math.round((r.y + r.h) / dpr - 12);
+            var pxLeft = Math.round(r.x / dpr + 14);
+            var pxTop = Math.round((r.y + r.h) / dpr - 14);
 
             /* 位置也纳入去重：每帧写 left/top 会触发样式重算，静止时不该有开销 */
             var key = barPx + '|' + labelTxt + '|' + pxTxt + '|' +
@@ -5256,11 +5508,53 @@
         if (this.scheduleHud) { this.scheduleHud(); }
     };
 
-    /* 相机锁：框选过程中禁止旋转/平移/缩放，避免选区随视角漂移 */
+    /* 相机锁有两个来源：框选临时锁与用户锁定；任一为真都禁止视角操作。 */
+    App.prototype._syncCameraLock = function ()
+    {
+        this.cameraLockSeg = !!this.cameraLockSeg;
+        this.cameraLockUser = !!this.cameraLockUser;
+        this.cameraLocked = this.cameraLockSeg || this.cameraLockUser;
+        /* 拾取光标只跟框选走，用户锁定视角不应改变光标语义。 */
+        if (typeof this.setPickCursor === 'function') { this.setPickCursor(this.cameraLockSeg); }
+    };
+
     App.prototype.setCameraLock = function (on)
     {
-        this.cameraLocked = !!on;
-        if (typeof this.setPickCursor === 'function') { this.setPickCursor(on); }
+        this.cameraLockSeg = !!on;
+        this._syncCameraLock();
+    };
+
+    /* 用户锁定：按钮与 L 共用；提示走状态栏，不进截图/HUD 合成。 */
+    App.prototype.setUserViewLock = function (on)
+    {
+        var next = !!on;
+        if (this.userViewLocked === next) { return next; }
+        this.userViewLocked = next;
+        this.cameraLockUser = next;
+        this._syncCameraLock();
+
+        if (global.MV.ui && global.MV.ui.syncViewLock) { global.MV.ui.syncViewLock(next); }
+        if (global.MV.ui && global.MV.ui.setInfo)
+        {
+            global.MV.ui.setInfo(next
+                ? '视角已锁定：拖动 / 滚轮 / 立方体 / 适应 / 回正 / 视角切换暂不可用，按 L 或点「锁定」按钮解锁'
+                : '视角已解锁', true);
+        }
+        return next;
+    };
+
+    /* 被拦截的操作统一提示；1.5s 节流，避免连续拖动刷屏。 */
+    App.prototype.notifyViewLocked = function (action)
+    {
+        if (!this.userViewLocked) { return false; }
+        var now = Date.now ? Date.now() : 0;
+        if (now - (this._lastLockHint || 0) < 1500) { return true; }
+        this._lastLockHint = now;
+        if (global.MV.ui && global.MV.ui.setInfo)
+        {
+            global.MV.ui.setInfo('视角已锁定：' + (action || '该操作') + '暂不可用，按 L 或点「锁定」按钮解锁', true);
+        }
+        return true;
     };
 
     App.prototype.bindPointer = function ()
@@ -5274,7 +5568,8 @@
         {
             if (self.cameraLocked)
             {
-                return;                          // 框选中：不响应旋转/平移
+                self.notifyViewLocked('拖动视角');
+                return;                          // 锁定期间不响应旋转/平移
             }
             if (e.button !== 0 && e.button !== 1 && e.button !== 2)
             {
@@ -5386,7 +5681,8 @@
             if (self.cameraLocked)
             {
                 e.preventDefault();
-                return;                      // 框选中：不响应缩放
+                self.notifyViewLocked('滚轮缩放');
+                return;                      // 锁定期间不响应缩放
             }
 
             e.preventDefault();

@@ -213,7 +213,7 @@
 
     function fmt3p(p)
     {
-        return p[0].toFixed(2) + ', ' + p[1].toFixed(2) + ', ' + p[2].toFixed(2);
+        return p[0].toFixed(3) + ',' + p[1].toFixed(3) + ',' + p[2].toFixed(3);
     }
 
     function xformNormals(arr, m)
@@ -3339,127 +3339,6 @@
 
     var markLayers = {};            // id -> { box, els }
 
-    var markMeasure = null;
-    function markTextWidth(text)
-    {
-        if (!markMeasure)
-        {
-            markMeasure = document.createElement('canvas').getContext('2d');
-        }
-        markMeasure.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
-        return markMeasure.measureText(text).width + 16;   // padding 14 + border 2
-    }
-
-    function markOverlap(a, b)
-    {
-        var w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
-        var h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
-        return w > 0 && h > 0 ? w * h : 0;
-    }
-
-    function markObstacles()
-    {
-        var host = $('view-area');
-        if (!host) { return []; }
-        var hr = host.getBoundingClientRect(), out = [];
-        ['pickbar', 'pick-table', 'progress', 'help', 'sfbar', 'seg-bar'].forEach(function (id)
-        {
-            var el = $(id);
-            if (!el || !el.offsetWidth || !el.offsetHeight) { return; }
-            var r = el.getBoundingClientRect();
-            out.push({ x: r.left - hr.left - 3, y: r.top - hr.top - 3,
-                w: r.width + 6, h: r.height + 6 });
-        });
-        return out;
-    }
-
-    function markViewBounds(vi)
-    {
-        var v = app && app.views && app.views[vi];
-        if (!v || !v.rect) { return null; }
-        var dpr = (app && app.dpr) || 1;
-        return { x: v.rect.x / dpr, y: v.rect.y / dpr,
-            w: v.rect.w / dpr, h: v.rect.h / dpr };
-    }
-
-    /* 屏幕空间避让：锚点上方优先，冲突时按固定候选位旋转；上一帧偏移优先，
-     * 避免拖动时在多个候选位之间来回跳。 */
-    function layoutMarks(items, els)
-    {
-        var obstacles = markObstacles();
-        var placed = [], order = [], i;
-        for (i = 0; i < items.length; i++) { order.push(i); }
-        order.sort(function (a, b)
-        {
-            var pa = /active/.test(items[a].cls) ? 0 : 1;
-            var pb = /active/.test(items[b].cls) ? 0 : 1;
-            return pa - pb || (items[a].depth || 0) - (items[b].depth || 0) || a - b;
-        });
-
-        for (var oi = 0; oi < order.length; oi++)
-        {
-            var k = order[oi], it = items[k], h = 17;
-            var w = markTextWidth(it.tag + String(it.num));
-            var offs = [[0, -14], [0, 14], [w / 2 + 12, -8], [-w / 2 - 12, -8],
-                [w / 2 + 12, 10], [-w / 2 - 12, 10], [0, -34], [0, 34],
-                [w + 16, -26], [-w - 16, -26], [w + 16, 26], [-w - 16, 26]];
-            var markKey = it.tag + ':' + it.num + ':' + it.vi;
-            /* 偏移按标签身份记忆，不能按索引；点增删后索引对应的已是另一个点。 */
-            var prev = els[k] && els[k].__markKey === markKey ? els[k].__markOff : null;
-            if (prev)
-            {
-                for (var pi = offs.length - 1; pi >= 0; pi--)
-                {
-                    if (Math.abs(offs[pi][0] - prev.x) < 1 && Math.abs(offs[pi][1] - prev.y) < 1)
-                    {
-                        offs.splice(pi, 1); offs.unshift([prev.x, prev.y]); break;
-                    }
-                }
-            }
-
-            var vb = markViewBounds(it.vi), best = null, bestPen = Infinity, chosen = null;
-            for (var ci = 0; ci < offs.length; ci++)
-            {
-                var cx = it.x + offs[ci][0], cy = it.y + offs[ci][1];
-                var rect = { x: cx - w / 2, y: cy - h / 2, w: w, h: h };
-                if (vb && (rect.x < vb.x + 2 || rect.y < vb.y + 2 ||
-                    rect.x + rect.w > vb.x + vb.w - 2 || rect.y + rect.h > vb.y + vb.h - 2))
-                {
-                    continue;
-                }
-                var pen = 0, ri, oi2;
-                for (ri = 0; ri < placed.length; ri++) { pen += markOverlap(rect, placed[ri]); }
-                for (oi2 = 0; oi2 < obstacles.length; oi2++) { pen += markOverlap(rect, obstacles[oi2]) * 2; }
-                if (pen === 0)
-                {
-                    chosen = { rect: rect, off: { x: offs[ci][0], y: offs[ci][1] } };
-                    break;
-                }
-                if (pen < bestPen) { bestPen = pen; best = chosen = { rect: rect, off: { x: offs[ci][0], y: offs[ci][1] } }; }
-            }
-            if (!chosen) { chosen = best; }
-            if (!chosen)
-            {
-                var rx = it.x - w / 2, ry = it.y - 14 - h / 2;
-                if (vb)
-                {
-                    rx = Math.max(vb.x + 2, Math.min(rx, vb.x + vb.w - w - 2));
-                    ry = Math.max(vb.y + 2, Math.min(ry, vb.y + vb.h - h - 2));
-                }
-                chosen = { rect: { x: rx, y: ry, w: w, h: h },
-                    off: { x: rx + w / 2 - it.x, y: ry + h / 2 - it.y } };
-            }
-
-            it.lx = chosen.rect.x + w / 2;
-            it.ly = chosen.rect.y + h / 2;
-            it.off = chosen.off;
-            /* .pick-mark 有 1px 边框；伪元素 left/top 相对 padding box。 */
-            it.dotX = w / 2 - chosen.off.x - 1;
-            it.dotY = h / 2 - chosen.off.y - 3.5;
-            placed.push(chosen.rect);
-        }
-    }
-
     function ensureMarkLayer(id)
     {
         var rec = markLayers[id];
@@ -3515,8 +3394,6 @@
             rec.box.appendChild(el);
             els.push(el);
         }
-        layoutMarks(items, els);
-
         for (var k = 0; k < els.length; k++)
         {
             var el2 = els[k];
@@ -3530,13 +3407,8 @@
             var it = items[k];
 
             el2.style.display = '';          /* 交给样式表的 flex，别写死 block */
-            el2.style.left = it.lx.toFixed(1) + 'px';
-            el2.style.top = it.ly.toFixed(1) + 'px';
-            /* 标签避让后圆点不能跟着走：用 CSS 变量把圆点钉回原锚点。 */
-            el2.style.setProperty('--dot-x', it.dotX.toFixed(1) + 'px');
-            el2.style.setProperty('--dot-y', it.dotY.toFixed(1) + 'px');
-            el2.__markKey = it.tag + ':' + it.num + ':' + it.vi;
-            el2.__markOff = it.off;
+            el2.style.left = it.x.toFixed(1) + 'px';
+            el2.style.top = it.y.toFixed(1) + 'px';
             el2.className = 'pick-mark ' + it.cls;
 
             /* 前缀与编号分开放（样式里同字号、只差透明度），内容全是内部常量 */
@@ -5780,6 +5652,22 @@
         if (!noLog) { pushLog(text, level); }
     }
 
+    /* 锁定按钮与顶栏徽标：放在 #view-area 外，不进入截图/HUD 合成。 */
+    function syncViewLock(locked)
+    {
+        var b = $('btn-lock-view');
+        if (b)
+        {
+            b.classList.toggle('active', !!locked);
+            b.textContent = '锁定';
+            b.title = locked
+                ? '视角已锁定：按 L 或点此解锁'
+                : '锁定当前视角：禁止拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换（快捷键 L）';
+        }
+        var chip = $('view-lock-chip');
+        if (chip) { chip.classList.toggle('hidden', !locked); }
+    }
+
     function setStats(fps, layerCount, triangles, points, detail)
     {
         $('st-fps').textContent = fps + ' fps';
@@ -6595,20 +6483,29 @@
 
             var title = document.createElement('div');
             title.className = 'pick-title' + (inCalc ? ' pick-title-active' : '');
-            title.textContent = 'P' + (i + 1) + '  ' + h.layer.name +
-                (h.layer.kind === 'mesh' ? ' · 网格' : ' · 点云') +
-                (inCalc ? '   ● 参与计算' : '');
+
+            var name = document.createElement('span');
+            name.className = 'pick-name';
+            name.textContent = 'P' + (i + 1) + '  ' + h.layer.name +
+                (h.layer.kind === 'mesh' ? ' · 网格' : ' · 点云');
+            title.appendChild(name);
+
+            if (inCalc)
+            {
+                var badge = document.createElement('span');
+                badge.className = 'pick-calc-badge';
+                badge.textContent = '计算';
+                title.appendChild(badge);
+            }
             row.appendChild(title);
 
             var lines = [];
-            /* 坐标 + 法向同一行，紧凑格式（2 位小数）：面板宽度刚好容下。 */
-            var f2 = function (v) { return (Math.abs(v) < 100 ? v.toFixed(2) : fmtNum(v)); };
-            var line = '坐标 ' + f2(h.pos[0]) + ',' + f2(h.pos[1]) + ',' + f2(h.pos[2]);
+            lines.push('坐标  ' + fmtNum(h.pos[0]) + ', ' + fmtNum(h.pos[1]) + ', ' + fmtNum(h.pos[2]));
             if (h.normal)
             {
-                line += '  法向 ' + f2(h.normal[0]) + ',' + f2(h.normal[1]) + ',' + f2(h.normal[2]);
+                lines.push('法向  ' + fmtNum(h.normal[0]) + ', ' +
+                    fmtNum(h.normal[1]) + ', ' + fmtNum(h.normal[2]));
             }
-            lines.push(line);
             if (h.tag !== null && h.tag !== undefined)
             {
                 lines.push('标签  ' + fmtNum(h.tag));
@@ -6634,28 +6531,61 @@
          * 用最早的三个会让"刚点的那个点"完全不参与计算，反而要看它就得
          * 清空重来。现在始终跟着最新的走，编号也如实反映（P4→P5 这样）。 */
         var np = points.length;
-        var out = [];
+        var calc = $('pick-calc');
+        calc.innerHTML = '';
+        calc.classList.toggle('hidden', np < 2);
+
+        /* 主结果（距离/角度）右对齐加粗，副项（分量/边长）同列左对齐：
+         * 扫描时先看到数值，再按标签找细节，不用在纯文本里数空格。 */
+        function calcRow(label, expr, value, wide)
+        {
+            var row = document.createElement('div');
+            row.className = 'calc-row' + (wide ? ' calc-wide' : '');
+
+            var k = document.createElement('span');
+            k.className = 'calc-label';
+            k.textContent = label;
+
+            var v = document.createElement('span');
+            v.className = wide ? 'calc-detail' : 'calc-expr';
+            v.textContent = expr;
+
+            row.appendChild(k);
+            row.appendChild(v);
+            if (!wide)
+            {
+                var n = document.createElement('span');
+                n.className = 'calc-value';
+                n.textContent = value;
+                row.appendChild(n);
+            }
+            calc.appendChild(row);
+        }
 
         if (np >= 2)
         {
+            var head = document.createElement('div');
+            head.className = 'calc-head';
+            head.textContent = '计算结果';
+            calc.appendChild(head);
+
             var a = points[np - 2].pos;
             var b = points[np - 1].pos;
-            out.push('距离 P' + (np - 1) + '\u2192P' + np + '  ' + fmtNum(vecLen(a, b)));
-            out.push('\u0394x ' + fmtNum(b[0] - a[0]) +
-                '   \u0394y ' + fmtNum(b[1] - a[1]) +
-                '   \u0394z ' + fmtNum(b[2] - a[2]));
+            calcRow('距离', 'P' + (np - 1) + '\u2192P' + np, fmtNum(vecLen(a, b)));
+            calcRow('\u0394', 'x ' + fmtNum(b[0] - a[0]) +
+                '   y ' + fmtNum(b[1] - a[1]) +
+                '   z ' + fmtNum(b[2] - a[2]), '', true);
         }
         if (np >= 3)
         {
             var p1 = points[np - 3].pos;
             var p2 = points[np - 2].pos;
             var p3 = points[np - 1].pos;
-            out.push('角度 \u2220P' + (np - 2) + 'P' + (np - 1) + 'P' + np +
-                '  ' + angleAt(p1, p2, p3).toFixed(2) + '\u00B0');
-            out.push('边长 P' + (np - 1) + 'P' + (np - 2) + ' ' + fmtNum(vecLen(p2, p1)) +
-                '   P' + (np - 1) + 'P' + np + ' ' + fmtNum(vecLen(p2, p3)));
+            calcRow('角度', '\u2220P' + (np - 2) + 'P' + (np - 1) + 'P' + np,
+                angleAt(p1, p2, p3).toFixed(2) + '\u00B0');
+            calcRow('边长', 'P' + (np - 1) + 'P' + (np - 2) + ' ' + fmtNum(vecLen(p2, p1)) +
+                '   P' + (np - 1) + 'P' + np + ' ' + fmtNum(vecLen(p2, p3)), '', true);
         }
-        $('pick-calc').textContent = out.join('\n');
     }
 
     /* ---------------- 单窗口 / 双窗口布局 ---------------- */
@@ -6754,9 +6684,15 @@
          * 看起来像按钮失灵。本项只负责视觉：danger 色 + 与「适应」分隔。 */
         $('btn-clear').addEventListener('click', function () { app.clearAll(); });
         $('btn-shot').addEventListener('click', function () { app.screenshot(); });
+        $('btn-lock-view').addEventListener('click', function ()
+        {
+            app.setUserViewLock(!app.userViewLocked);
+        });
+        syncViewLock(!!app.userViewLocked);
 
         $('btn-fit').addEventListener('click', function ()
         {
+            if (app.notifyViewLocked('适应视图')) { return; }
             app.fitAll();
             setInfo('视图已按当前数据铺满');
         });
@@ -6848,6 +6784,7 @@
                 go.addEventListener('click', function (ev)
                 {
                     ev.stopPropagation();
+                    if (app.notifyViewLocked('切换视角')) { return; }
                     app.switchToView(item.id);
                     setInfo('已应用视角：' + item.name, true);
                 });
@@ -8703,6 +8640,7 @@
         renderProps: renderProps,
         setProgress: setProgress,
         setInfo: setInfo,
+        syncViewLock: syncViewLock,
         solveRigid: solveRigid,
         setStats: setStats,
         showConfirm: showConfirm,

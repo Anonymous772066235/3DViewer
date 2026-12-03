@@ -3068,21 +3068,34 @@
      * STL 这类无索引格式先焊接成唯一顶点表 + 重映射索引，再走同一条路径。
      * 线框/边界 EBO 必须直接写顶点表下标，焊接 id 只用于去重键。
      */
-    /* 线框 + 面法向：逐面独立计算，零全局 Map。
-     * 线框直接输出每面 3 条边（共享边重复画在同位置，视觉无差别），
-     * 避免为「边界统计」让所有线框/法向都承担千万级 Map 开销。
-     * 每 CHUNK 面让出主线程一次，供进度条刷新；线框与法向共用这一次计算。 */
+    /* 线框 + 面法向：逐面算法向，边按焊接顶点 id 去重。
+     * 去重键用 Float64 原生排序，避免百万级 Map；下标超过 2^26 时退化为逐面边。 */
     function computeTopoAsync(positions, triangles, tri, onProgress, onDone)
     {
         var nTri = triangles ? Math.floor(triangles.length / 3)
                              : Math.floor(positions.length / 9);
         if (tri > nTri) { tri = nTri; }
         var CHUNK = 200000;
+        var LIM = BOUND_LIM;
+        var canDedup = Math.floor(positions.length / 3) < LIM;
         var faces = new Float32Array(tri * 6);
-        var edges = new Uint32Array(tri * 6);
-        var nf = 0, ne = 0, i = 0;
+        var edgeKeys = canDedup ? new Float64Array(tri * 3) : null;
+        var edges = canDedup ? null : new Uint32Array(tri * 6);
+        var nf = 0, ne = 0, nk = 0, i = 0;
         var sumEdge = 0, cntEdge = 0;
         var probe = Math.max(1, Math.floor(tri / 512));
+
+        function addEdge(a, b)
+        {
+            if (canDedup)
+            {
+                edgeKeys[nk++] = (a < b ? a : b) * LIM + (a < b ? b : a);
+            }
+            else
+            {
+                edges[ne++] = a; edges[ne++] = b;
+            }
+        }
 
         function step()
         {
@@ -3122,15 +3135,35 @@
                                 Math.sqrt(ex * ex + ey * ey + ez * ez)) / 3;
                     cntEdge++;
                 }
-                edges[ne++] = v0; edges[ne++] = v1;
-                edges[ne++] = v1; edges[ne++] = v2;
-                edges[ne++] = v2; edges[ne++] = v0;
+                addEdge(v0, v1);
+                addEdge(v1, v2);
+                addEdge(v2, v0);
             }
             if (onProgress) { onProgress(tri > 0 ? i / tri : 1); }
             if (i < tri)
             {
                 global.setTimeout(step, 0);
                 return;
+            }
+            if (canDedup)
+            {
+                var keys = edgeKeys.subarray(0, nk);
+                keys.sort();
+                var uniq = 0, prev = -1;
+                for (var k0 = 0; k0 < keys.length; k0++)
+                {
+                    if (keys[k0] !== prev) { uniq++; prev = keys[k0]; }
+                }
+                edges = new Uint32Array(uniq * 2);
+                prev = -1;
+                for (var k1 = 0; k1 < keys.length; k1++)
+                {
+                    if (keys[k1] === prev) { continue; }
+                    prev = keys[k1];
+                    var lo = Math.floor(prev / LIM);
+                    edges[ne++] = lo;
+                    edges[ne++] = prev - lo * LIM;
+                }
             }
             if (onDone)
             {
@@ -3578,6 +3611,9 @@ if (typeof importScripts === 'function')
                     /* 网格：在 Worker 内接着做预处理，省一次主线程往返 */
                     var pos = data.positions;
                     var tri, an, ix, sc, badIdx = 0;
+                    /* URL/拖放导入时主线程拿不到 format，这里按解析结果兜底：
+                     * STL 必须焊接，否则 uniqVerts 与 remap 的顶点域不一致。 */
+                    var weldSoup = !!m.weld || /^STL/i.test(data.format || '');
 
                     if (data.indexed && data.indices && data.vertCount)
                     {
@@ -3603,7 +3639,7 @@ if (typeof importScripts === 'function')
                     {
                         tri = Math.floor(pos.length / 9);
                         an = analyzeMesh(pos);
-                        ix = buildIndexed(pos, !!m.weld, an);
+                        ix = buildIndexed(pos, weldSoup, an);
                         sc = buildSpaceChunks(ix, tri);
                         var maxId = ix.vcount - 1;
                         for (var bi = 0; bi < sc.idx.length; bi++)
@@ -3614,7 +3650,9 @@ if (typeof importScripts === 'function')
                         data.preBadIdx = badIdx;
                     }
 
-                    data.vertCount = an.vertCount;
+                    /* 三个字段必须同源：vertCount 指向 ix.verts 的顶点数，
+                     * 不能再用 an.vertCount（未焊接时它只描述候选唯一顶点表）。 */
+                    data.vertCount = ix.vcount;
                     data.bbox = an.bbox;
                     /* 唯一顶点表字段：positions 保留解析器的原始 soup 语义（STL 导出保真），
                      * uniqVerts/remap 是焊接后唯一顶点 + 面索引（渲染/拓扑/导出共用）。

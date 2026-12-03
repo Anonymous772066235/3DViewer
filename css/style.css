@@ -209,6 +209,29 @@ button.primary {
     color: #fff;
 }
 
+#btn-lock-view.active {
+    background: var(--accent-2);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+.view-lock-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 8px;
+    border: 1px solid var(--warn);
+    border-radius: 999px;
+    background: rgba(210, 153, 34, .16);
+    color: var(--warn);
+    font-size: 11px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+html.theme-light .view-lock-chip {
+    background: rgba(154, 103, 0, .10);
+}
+
 /* 顶栏分组分隔线：用 dim 而不是 line —— line 在深色底下几乎看不见，
  * 分组就失去了意义（原本 5 个功能挤成一片） */
 .toolbar .sep {
@@ -748,13 +771,7 @@ body.split-dragging {
     padding: 3px 10px;
     border-radius: 4px;
     font-size: 11px;
-    line-height: 16px;
     letter-spacing: .5px;
-    /* HUD 按 computed style 绘制：flex 居中 + 固定行高才能同时保证横纵居中 */
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    text-align: center;
     background: rgba(20, 24, 33, .72);
     border: 1px solid var(--line);
     color: var(--text);
@@ -778,10 +795,6 @@ body.split-dragging {
     font-size: 12px;
     background: rgba(16, 19, 26, .5);
     pointer-events: none;
-    /* HUD 按 computed style 绘制：flex 居中才能真正上下左右居中 */
-    display: flex;
-    align-items: center;
-    justify-content: center;
     text-align: center;
 }
 
@@ -848,12 +861,6 @@ body.split-dragging {
     border: 1px solid var(--line);
     border-radius: 6px;
     box-shadow: var(--shadow);
-    z-index: 20;   /* 面板层，高于拾取标记 */
-}
-
-/* 与拾取窗同处右上角：两者同时打开时把帮助移到拾取窗左侧 */
-#view-area:has(#pickbar:not(.hidden)) #help {
-    right: 348px;
 }
 
 #help.hidden { display: none; }
@@ -996,7 +1003,7 @@ html.theme-light .st-log-row.warn { color: #9a6a00; }
 #statusbar .link {
     background: transparent;
     border: none;
-    color: var(--dim);
+    color: var(--text-2);   /* --dim 在浅色状态栏上对比 4.18:1，不达 4.5 */
     padding: 0 4px;
 }
 
@@ -1097,8 +1104,8 @@ button.active:hover {
     background: rgba(17, 21, 27, 0.88);
     border: 1px solid var(--line);
     border-radius: 5px;
-    z-index: 20;   /* 面板层，高于拾取标记 */
-    pointer-events: auto;   /* 原 none 导致 sf-close 按钮点不到 */
+    z-index: 5;
+    pointer-events: auto;   /* 不改变视觉：保留 sf-close 可点击 */
 }
 
 #sfbar.hidden {
@@ -1145,7 +1152,7 @@ button.active:hover {
 #axis-cube {
     position: absolute;
     left: 12px;
-    bottom: 34px;   /* 上移给下方的像素尺寸标签留位置（标签在立方体正下方） */
+    bottom: 12px;
     width: 96px;
     height: 96px;
     z-index: 4;
@@ -1288,16 +1295,14 @@ button.danger:hover {
     position: absolute;
     right: 16px;
     top: 14px;
-    /* 紧凑格式"坐标 x,y,z  法向 x,y,z"（2 位小数），刚好放下并留一点余量 */
-    width: 320px;
-    max-width: calc(100vw - 32px);
+    width: 272px;
     max-height: 62%;
     overflow-y: auto;
     padding: 8px 10px 8px 10px;
     background: rgba(17, 21, 27, 0.92);
     border: 1px solid var(--line);
     border-radius: 5px;
-    z-index: 20;   /* 面板层：必须高于拾取标记(z6)，标签不应盖住面板 */
+    z-index: 8;   /* 高于拾取/选点标签层 z6，面板不被标签压住 */
     font-size: 11px;
     color: var(--text);
 }
@@ -1319,15 +1324,20 @@ button.danger:hover {
 .pick-head span {
     flex: 1 1 auto;
     font-weight: 600;
-    /* HUD 按 computed style 绘制：flex 居中才能让标题文字上下居中 */
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
 }
 
 .pick-row {
     padding: 5px 0;
     border-top: 1px solid var(--bg-soft);
+}
+
+.pick-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--accent);
+    margin-bottom: 2px;
+    white-space: nowrap;
 }
 
 /* 参与了距离 / 角度计算的那几行：与三维标记同色系 */
@@ -1336,26 +1346,92 @@ button.danger:hover {
     font-weight: 600;
 }
 
-.pick-title {
-    color: var(--accent);
-    margin-bottom: 2px;
+.pick-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.pick-calc-badge {
+    flex: 0 0 auto;
+    padding: 0 5px;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    color: #ff9f4a;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 14px;
 }
 
 .pick-info {
     color: var(--text);
-    white-space: nowrap;          /* 坐标+法向一行，不折行 */
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: pre-line;
     font-variant-numeric: tabular-nums;
 }
 
 #pick-calc {
-    margin-top: 6px;
-    padding-top: 6px;
-    border-top: 1px solid var(--line);
-    color: var(--warn);
-    white-space: pre-line;
+    margin-top: 8px;
+    padding: 6px 8px 7px;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--warn);
+    border-radius: 4px;
+    background: rgba(210, 153, 34, .08);
     font-variant-numeric: tabular-nums;
+}
+
+#pick-calc.hidden {
+    display: none;
+}
+
+.calc-head {
+    margin-bottom: 3px;
+    color: var(--warn);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: .5px;
+}
+
+.calc-row {
+    display: grid;
+    grid-template-columns: 30px 1fr auto;
+    align-items: baseline;
+    column-gap: 6px;
+    padding: 2px 0;
+}
+
+.calc-row + .calc-row {
+    border-top: 1px solid var(--bg-soft);
+}
+
+.calc-row.calc-wide {
+    grid-template-columns: 30px 1fr;
+}
+
+.calc-label {
+    color: var(--text-2);
+    font-size: 10px;
+}
+
+.calc-expr,
+.calc-detail {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+.calc-expr {
+    color: var(--text-2);
+}
+
+.calc-value {
+    color: var(--warn);
+    font-size: 12px;
+    font-weight: 700;
+    text-align: right;
+}
+
+.calc-detail {
+    color: var(--text);
+    font-weight: 600;
 }
 
 /* ---------- 顶栏工具下拉菜单 ---------- */
@@ -1367,7 +1443,8 @@ button.danger:hover {
 .menu-btn.active {
     background: var(--accent-2);
     border-color: var(--accent);
-    color: var(--text);
+    /* 蓝底必须配白字：两种主题下 --text（深/浅）在蓝底上对比都不足 4.5:1 */
+    color: #ffffff;
 }
 
 .menu {
@@ -2153,6 +2230,15 @@ html.theme-light #help {
     color: var(--text);
 }
 
+html.theme-light #pick-calc {
+    background: rgba(154, 103, 0, .08);
+}
+
+html.theme-light .pick-title-active,
+html.theme-light .pick-calc-badge {
+    color: #b35900;
+}
+
 html.theme-light .view-tag,
 html.theme-light #drop-hint {
     color: var(--dim);
@@ -2925,37 +3011,33 @@ html.theme-light #p-sfhist.sf-ruler {
     overflow: hidden;
 }
 
-/* 视觉口径：
- *   - 标签不压在点位上，抬高 14px，下方用一个小圆点精确指回点位
- *     （总高 17px + border-box，圆点圆心正好落回投影点，误差 < 1px）；
- *   - 底是半透明"玻璃"（dark: rgba(7,20,24,.88) + blur），文字用状态色本身，
- *     而不是反白的实心块 —— 实心亮块在深色点云上过曝，且容易和模型颜色打架；
- *   - 描边 + 外阴影给出层级，字号 11px，可读性靠对比不靠体积；
- *   - 字母与数字同一套字体度量（11px / 700 / 同字距），只靠 .86 的透明度做层次。 */
+/* 标签统一白底：文字/描边用深档高亮色，深浅主题同一套。
+ * 抬高 15.5px 让圆点落回投影点；min-width 34 让 P1/P99 等宽。 */
 .pick-mark {
-    --mark-c: #7ff0ef;
-    --mark-bg: rgba(7, 20, 24, .88);
-    --mark-line: rgba(53, 208, 208, .72);
-    --mark-halo: rgba(53, 208, 208, .22);
+    --mark-c: #0f766e;
+    --mark-bg: #fff;
+    --mark-halo: rgba(15, 118, 110, .16);
 
     position: absolute;
-    transform: translate(-50%, -50%);   /* 上抬 14px 由 JS 写入 top 完成，便于 HUD 精确复刻 */
+    transform: translate(-50%, calc(-50% - 15.5px));
     display: flex;
     align-items: center;
-    height: 17px;
-    padding: 0 7px;
-    box-sizing: border-box;      /* 圆点位置按 17px 总高推算，必须把边框算进去 */
+    justify-content: center;
+    min-width: 34px;
+    height: 20px;
+    padding: 0 4px;
+    box-sizing: border-box;      /* 圆点位置按 20px 总高推算，必须把边框算进去 */
     border-radius: 999px;
     white-space: nowrap;
     color: var(--mark-c);
     background: var(--mark-bg);
-    border: 1px solid var(--mark-line);
+    border: 2px solid var(--mark-c);
     box-shadow: 0 2px 8px rgba(0, 0, 0, .52), 0 0 0 1px rgba(255, 255, 255, .05) inset;
     backdrop-filter: blur(6px) saturate(1.15);
     -webkit-backdrop-filter: blur(6px) saturate(1.15);
     font-family: ui-monospace, Menlo, Consolas, monospace;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 900;
     line-height: 1;
 }
 
@@ -2963,8 +3045,8 @@ html.theme-light #p-sfhist.sf-ruler {
 .pick-mark::after {
     content: '';
     position: absolute;
-    left: var(--dot-x, 50%);
-    top: var(--dot-y, 20px);   /* 默认仍落在标签下方 3px；避让后由 JS 钉回锚点 */
+    left: 50%;
+    top: calc(100% + 3px);
     width: 5px;
     height: 5px;
     margin-left: -2.5px;
@@ -2984,66 +3066,26 @@ html.theme-light #p-sfhist.sf-ruler {
     opacity: 1;
 }
 
-/* 目标侧（被移动的图层）：琥珀色，与参考侧区分 */
+/* 白底标签统一用深档高亮色，深浅主题同色；P/A/R 三态互不相同。 */
 .pick-mark.dst {
-    --mark-c: #ffc857;
-    --mark-bg: rgba(30, 21, 5, .88);
-    --mark-line: rgba(240, 180, 41, .72);
-    --mark-halo: rgba(240, 180, 41, .22);
+    --mark-c: #b35900;
+    --mark-halo: rgba(179, 89, 0, .16);
 }
 
-/* 参考侧（固定图层）：青色 */
 .pick-mark.ref {
-    --mark-c: #7ff0ef;
-    --mark-bg: rgba(7, 20, 24, .88);
-    --mark-line: rgba(53, 208, 208, .72);
-    --mark-halo: rgba(53, 208, 208, .22);
+    --mark-c: #0f766e;
+    --mark-halo: rgba(15, 118, 110, .16);
 }
 
-/* 浅色主题：玻璃换成白雾，文字压暗到同色系深档（亮青/亮琥珀在白底上不可读） */
-html.theme-light .pick-mark.dst {
-    --mark-c: #8a5a00;
-    --mark-bg: rgba(255, 252, 245, .92);
-    --mark-line: rgba(201, 143, 18, .60);
-    --mark-halo: rgba(201, 143, 18, .14);
-}
-
-html.theme-light .pick-mark.ref {
-    --mark-c: #0b6e6e;
-    --mark-bg: rgba(248, 253, 253, .92);
-    --mark-line: rgba(26, 156, 156, .60);
-    --mark-halo: rgba(26, 156, 156, .14);
-}
-
-/* 工具拾取（P{i}）：紫色系 —— 与 R（青）/ A（琥珀）都不同色，
- * 避免"配准选点"与"量距离"两套标签混在一起分不清。 */
 .pick-mark.pick.active {
-    --mark-c: #c9a7ff;
-    --mark-bg: rgba(26, 17, 40, .88);
-    --mark-line: rgba(178, 140, 255, .72);
-    --mark-halo: rgba(178, 140, 255, .22);
+    --mark-c: #8250df;
+    --mark-halo: rgba(130, 80, 223, .16);
 }
 
 /* 更早的拾取点只作参照（不参与最近 3 个的距离 / 角度计算） */
 .pick-mark.pick.idle {
-    --mark-c: #9aa4b2;
-    --mark-bg: rgba(20, 24, 28, .85);
-    --mark-line: rgba(120, 132, 148, .55);
-    --mark-halo: rgba(120, 132, 148, .16);
-}
-
-html.theme-light .pick-mark.pick.active {
-    --mark-c: #6b39c9;
-    --mark-bg: rgba(250, 247, 255, .92);
-    --mark-line: rgba(140, 100, 220, .60);
-    --mark-halo: rgba(140, 100, 220, .14);
-}
-
-html.theme-light .pick-mark.pick.idle {
     --mark-c: #5b6572;
-    --mark-bg: rgba(248, 250, 252, .92);
-    --mark-line: rgba(140, 150, 162, .55);
-    --mark-halo: rgba(140, 150, 162, .12);
+    --mark-halo: rgba(91, 101, 114, .14);
 }
 
 /* ---------- 选点表格：浮在视图区右上角，标题栏可拖动 ----------
@@ -3057,12 +3099,12 @@ html.theme-light .pick-mark.pick.idle {
     z-index: 40;
     display: none;              /* flex，由 setRegTableVisible 切 */
     flex-direction: column;
-    max-width: min(620px, 52vw);
+    width: min(450px, calc(100% - 32px));
     background: var(--bg);
     border: 1px solid var(--line);
     border-radius: 5px;
     box-shadow: var(--shadow);
-    font-size: 11px;
+    font-size: 12px;
     color: var(--text);
     user-select: none;
 }
@@ -3071,7 +3113,7 @@ html.theme-light .pick-mark.pick.idle {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 5px 6px 5px 9px;
+    padding: 6px 8px 6px 10px;
     background: var(--bg-soft);
     border-bottom: 1px solid var(--line);
     border-radius: 5px 5px 0 0;
@@ -3119,6 +3161,7 @@ html.theme-light .pick-mark.pick.idle {
 
 .pick-table table {
     border-collapse: collapse;
+    table-layout: fixed;
     width: 100%;
 }
 
@@ -3126,7 +3169,7 @@ html.theme-light .pick-mark.pick.idle {
     position: sticky;
     top: 0;
     z-index: 1;
-    padding: 4px 6px;
+    padding: 5px 7px;
     background: var(--bg);
     border-bottom: 1px solid var(--line);
     color: var(--dim);
@@ -3136,7 +3179,7 @@ html.theme-light .pick-mark.pick.idle {
 }
 
 .pick-table td {
-    padding: 3px 6px;
+    padding: 4px 7px;
     border-bottom: 1px solid var(--line-soft);
     font-family: ui-monospace, Menlo, Consolas, monospace;
     white-space: nowrap;
@@ -3146,12 +3189,14 @@ html.theme-light .pick-mark.pick.idle {
 .pick-table tr:hover td { background: var(--bg-soft); }
 
 .pick-table td.c-id,
-.pick-table th.c-id { text-align: right; color: var(--dim); }
-.pick-table td.c-err { text-align: right; color: var(--ok); }
+.pick-table th.c-id { width: 30px; text-align: right; color: var(--dim); }
+.pick-table td.c-err,
+.pick-table th.c-err { width: 60px; text-align: right; }
+.pick-table td.c-err { color: var(--ok); }
 .pick-table tr.half td.c-err { color: var(--dim); }
 
 .pick-table td.c-del,
-.pick-table th.c-del { width: 20px; padding: 0 2px; }
+.pick-table th.c-del { width: 22px; padding: 0 2px; }
 
 .pick-del {
     width: 16px;
@@ -3178,7 +3223,7 @@ html.theme-light .pick-mark.pick.idle {
 }
 
 .pick-table-foot {
-    padding: 4px 9px;
+    padding: 5px 10px;
     border-top: 1px solid var(--line);
     background: var(--bg-soft);
     border-radius: 0 0 5px 5px;
@@ -3818,8 +3863,9 @@ button.primary:disabled {
     gap: 4px;
     font: 11px/1.15 ui-monospace, "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;
-    color: var(--text);   /* 原 --text-dim 从未定义，回退继承导致对比失控 */
-    opacity: 1;           /* 关键信息要清晰，0.9 在浅色下太淡 */
+    color: var(--text-dim);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    opacity: 0.9;
     white-space: nowrap;
 }
 
@@ -3846,8 +3892,9 @@ button.primary:disabled {
     transform: translateY(-100%);
     font: 10px/1.15 ui-monospace, "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;
-    color: var(--text);   /* 原 --text-dim 未定义 */
-    opacity: 0.9;
+    color: var(--text-dim);
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+    opacity: 0.7;
     letter-spacing: 0.2px;
     white-space: nowrap;
     transition: opacity 0.18s ease;

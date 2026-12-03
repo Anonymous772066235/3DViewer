@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.4" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.4" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.4" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.4" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.4" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.4" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.5" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.5" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.5" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.5" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.5" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.5" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -71,6 +71,8 @@
             <!-- 视图：高频且安全 -->
             <button id="btn-single" title="合并为单视口（快捷键 1 / 2）">单窗</button>
             <button id="btn-fit" title="按当前数据铺满视口（快捷键 F）">适应</button>
+            <button id="btn-lock-view" title="锁定当前视角：禁止拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换（快捷键 L）">锁定</button>
+            <span id="view-lock-chip" class="view-lock-chip hidden">视角已锁定 · L 解锁</span>
 
             <span class="sep"></span>
             <!-- 产出：截图 / 导出 -->
@@ -549,7 +551,7 @@
             <div class="view-tag left" id="tag-left">左侧 (A)</div>
             <div class="view-tag right" id="tag-right">右侧 (B)</div>
             <div id="split-line"></div>
-            <div id="drop-hint">拖拽Mesh或点云文件到左侧或右侧</div>
+            <div id="drop-hint">拖拽 STL / OBJ / PLY / 点云文件到左屏（A）或右屏（B）</div>
 
             <!-- 每个视口右下角的比例尺 + 像素尺寸；由 App.updateScaleHud() 按 rect 定位 -->
             <div class="scale-hud" id="scale-hud-0">
@@ -824,14 +826,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.4"></script>
-    <script src="js/worker_io.js?v=1.0.5.4"></script>
-    <script src="js/algo.js?v=1.0.5.4"></script>
-    <script src="js/render.js?v=1.0.5.4"></script>
+    <script src="js/core.js?v=1.0.5.5"></script>
+    <script src="js/worker_io.js?v=1.0.5.5"></script>
+    <script src="js/algo.js?v=1.0.5.5"></script>
+    <script src="js/render.js?v=1.0.5.5"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.4"></script>
-    <script src="js/ui.js?v=1.0.5.4"></script>
-    <script src="js/app.js?v=1.0.5.4"></script>
+    <script src="js/optimize.js?v=1.0.5.5"></script>
+    <script src="js/ui.js?v=1.0.5.5"></script>
+    <script src="js/app.js?v=1.0.5.5"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->
