@@ -339,6 +339,9 @@
             '<tr><td><kbd>Esc</kbd></td><td>逐层退出：确认框 → 菜单 → 浮层 → 帮助 → ' +
             '裁剪 → 拾取 → 选中</td></tr></table>';
 
+        html += '<p class="keyhelp-note">快捷键在图层属性面板里同样生效（勾选框 / 滑块 / 下拉框有焦点时也可直接按）；' +
+            '仅在文本框中输入时暂停，以免打断打字。确认框打开时一律不响应。</p>';
+
         box.innerHTML = html;
     }
 
@@ -360,13 +363,51 @@
         return parts.join('+');
     }
 
+    /* 只把"正在打字"的输入框视为可编辑；复选/单选/滑块/下拉/按钮不算。
+     * 否则点一下图层属性的 checkbox 或滑块后，P/W/N 等快捷键就全失效了。
+     * 下拉框的字母 type-ahead 由 selectTypeahead() 单独判断是否让位。 */
     function inEditable(e)
     {
         var t = e.target;
         if (!t) { return false; }
+        if (t.isContentEditable) { return true; }
         var tag = (t.tagName || '').toUpperCase();
-        if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') { return true; }
-        return !!t.isContentEditable;
+        if (tag === 'TEXTAREA') { return true; }
+        if (tag === 'INPUT')
+        {
+            var type = (t.type || 'text').toLowerCase();
+            /* 文本类输入才屏蔽；checkbox/radio/range/button/color 等不屏蔽 */
+            return type === 'text' || type === 'number' || type === 'search' ||
+                   type === 'email' || type === 'password' || type === 'url' ||
+                   type === 'tel' || type === 'date' || type === 'datetime-local' ||
+                   type === 'month' || type === 'week' || type === 'time';
+        }
+        return false;
+    }
+
+    /* SELECT 的字母 type-ahead 与快捷键共存：
+     * 若按下的字母能匹配当前下拉里某个选项的首字母，交给浏览器做 type-ahead；
+     * 否则（比如 P/W/N 在只有「A/B/S」的槽位下拉里）照常触发快捷键。
+     * 这样既保留下拉的键盘选择，又不在属性面板里丢快捷键。 */
+    function selectTypeahead(e)
+    {
+        var t = e.target;
+        if (!t || (t.tagName || '').toUpperCase() !== 'SELECT') { return false; }
+        if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) { return false; }
+        if (!e.key || e.key.length !== 1 || !/[a-z0-9]/i.test(e.key)) { return false; }
+        var ch = e.key.toLowerCase();
+        var opts = t.options || [];
+        for (var i = 0; i < opts.length; i++)
+        {
+            /* 选项文本可能是「左侧 (A)」——首字母是中文，但 value 是 A；
+             * text 里的括号字母也应算 type-ahead 候选。 */
+            var text = (opts[i].text || '').toLowerCase();
+            var val = (opts[i].value || '').toLowerCase();
+            if (val.charAt(0) === ch || text.charAt(0) === ch ||
+                /\([^)]*\)/.test(text) && text.replace(/^.*\(|\).*$/g, '').charAt(0) === ch)
+            { return true; }
+        }
+        return false;
     }
 
     function onKeydown(e)
@@ -387,6 +428,7 @@
         if (e.repeat) { return; }
         if (visible('modal') || visible('normdlg') || visible('typedlg') ||
             visible('memdlg') || visible('errdlg') || visible('coldlg')) { return; }
+        if (selectTypeahead(e)) { return; }   /* 下拉能用这个字母跳选项 → 让它自己处理 */
         if (inEditable(e)) { return; }
 
         for (var i = 0; i < KEYS.length; i++)
@@ -899,11 +941,14 @@
                 y: (ev.clientY - r.top) * cv.height / Math.max(r.height, 1)
             };
             self.drawAxisCube();
+            /* HUD 模式下真实 canvas 被隐藏，hover 高亮必须同步到 HUD */
+            if (self.renderHudNow) { self.renderHudNow(); }
         });
         this.cubeCanvas.addEventListener('mouseleave', function ()
         {
             self.cubeHover = null;
             self.drawAxisCube();
+            if (self.renderHudNow) { self.renderHudNow(); }
         });
         }
 
@@ -3803,10 +3848,10 @@
         var font = [s.fontStyle, s.fontVariant, s.fontWeight, fs + 'px', s.fontFamily]
             .filter(function (v) { return v && v !== 'normal'; }).join(' ');
         g.font = font || (fs + 'px sans-serif');
-        g.textBaseline = 'top';
         g.fillStyle = s.color || '#000';
         var pl = parseFloat(s.paddingLeft) || 0, pr = parseFloat(s.paddingRight) || 0;
         var pt = parseFloat(s.paddingTop) || 0;
+        var pb = parseFloat(s.paddingBottom) || 0;
         if (s.textAlign === 'center') { g.textAlign = 'center'; }
         else if (s.textAlign === 'right' || s.textAlign === 'end') { g.textAlign = 'right'; }
         else { g.textAlign = 'left'; }
@@ -3815,7 +3860,22 @@
         var flexCenter = (s.display === 'flex' || s.display === 'inline-flex') &&
             s.alignItems === 'center';
         var btnCenter = /^(BUTTON|INPUT)$/i.test(tag || '');   // 按钮 CSS 有固定 line-height，不能拿它判居中
-        var ty = (flexCenter || btnCenter) ? r.y + Math.max(0, (r.h - lh) / 2) : r.y + pt;
+        /* 单行文本统一视觉居中：用 textBaseline='middle' + 内容区中心。
+         * 旧版固定 'top' 并用 line-height 估算偏移，line-height 通常大于字形高度，
+         * 导致角标/按钮/拖拽提示文字整体偏下，视觉上"没居中"。 */
+        var singleLine = s.whiteSpace === 'nowrap' || s.textOverflow === 'ellipsis' ||
+            flexCenter || btnCenter;
+        var ty;
+        if (singleLine)
+        {
+            g.textBaseline = 'middle';
+            ty = r.y + pt + Math.max(0, (r.h - pt - pb) / 2);
+        }
+        else
+        {
+            g.textBaseline = 'top';
+            ty = r.y + pt;
+        }
         var avail = Math.max(0, r.w - pl - pr);
         var sh = hudParseBoxShadow(s.textShadow);
         var saved = false;
@@ -4366,6 +4426,27 @@
         });
     };
 
+    /* 后台标签页的 rAF 会被暂停甚至丢弃：若 _hudRaf 停在非零，
+     * 之后所有 scheduleHud 都会被去重吞掉、HUD 永久停在旧画面。
+     * 页面恢复时强制清掉挂起的 rAF 并重绘一次。 */
+    App.prototype.onHudVisibility = function ()
+    {
+        if (document.hidden)
+        {
+            if (this._hudRaf && global.cancelAnimationFrame)
+            {
+                global.cancelAnimationFrame(this._hudRaf);
+            }
+            this._hudRaf = 0;
+        }
+        else if (this._hudReady)
+        {
+            this._hudRaf = 0;
+            this.invalidateHud && this.invalidateHud();
+            this.renderHudNow();
+        }
+    };
+
     /* DOM 变化自动失效样式/布局快照；滚动不改变 DOM，需显式失效。 */
     App.prototype.initHud = function ()
     {
@@ -4380,16 +4461,17 @@
         this._hudCanvasEpoch = 0;
         this._hudKeySeq = 0;
 
+        /* 后台 rAF 停发兜底 */
+        document.addEventListener('visibilitychange', function () { self.onHudVisibility(); });
+
         var pickbar = document.getElementById('pickbar');
         if (pickbar)
         {
             pickbar.addEventListener('scroll', function () { self.invalidateHud(); });
         }
-        var pickTable = document.querySelector('.pick-table-body');
-        if (pickTable)
-        {
-            pickTable.addEventListener('scroll', function () { self.invalidateHud(); });
-        }
+        /* 配准表格是动态创建的，初始化时还不存在；
+         * scroll 不冒泡，但 capture 阶段能捕获后代滚动事件。 */
+        area.addEventListener('scroll', function () { self.invalidateHud(); }, true);
 
         if (global.MutationObserver)
         {
@@ -4457,7 +4539,7 @@
     };
 
     /* 静默像素级截图：视口 HUD 已 canvas 化，截图 = 合成 WebGL + HUD。
-     * 无需用户授权（getDisplayMedia），输出即屏幕上看到的像素。 */
+     * 纯本地 canvas 合成，无需屏幕捕获授权，输出即屏幕上看到的像素。 */
     App.prototype.screenshot = function ()
     {
         var self = this;
@@ -4469,7 +4551,7 @@
         /* 与屏幕同帧：先刷新 WebGL 与 HUD */
         this.renderFrame();
         if (this.onAfterRender) { this.onAfterRender(); }
-        if (this._hudReady) { this.renderHudNow(); }
+        else if (this._hudReady) { this.renderHudNow(); }   /* 兜底：onAfterRender 内部已画 HUD */
 
         var src = this.grabImage();
         var hud = document.getElementById('hud');
@@ -4977,9 +5059,10 @@
              * 比例尺贴**右下**，像素尺寸贴**左下**。 */
             var barLeft = Math.round((r.x + r.w) / dpr - 14);
             var barTop = Math.round((r.y + r.h) / dpr - 14);
-            /* 左视口的像素尺寸要让开左下角 96px 视角立方体 */
-            var pxLeft = Math.round(r.x / dpr + (i === 0 ? 116 : 14));
-            var pxTop = Math.round((r.y + r.h) / dpr - 14);
+            /* 像素尺寸放在视角立方体**正下方**：左视口左对齐立方体(left:12,bottom:34)，
+             * 右视口仍贴左下角。立方体上移后下方有 34px 空间容纳这行文字。 */
+            var pxLeft = Math.round(r.x / dpr + 12);
+            var pxTop = Math.round((r.y + r.h) / dpr - 12);
 
             /* 位置也纳入去重：每帧写 left/top 会触发样式重算，静止时不该有开销 */
             var key = barPx + '|' + labelTxt + '|' + pxTxt + '|' +
@@ -5123,13 +5206,12 @@
         light = !!light;
         this.settings.themeLight = light;
         // 与 CSS 的 --bg-deep 对齐：#eef1f5 / #0d1117
-        this.settings.bg = light ? [0.933, 0.945, 0.961] : [0.051, 0.067, 0.090];
-
-        // 「背景」色板控件显示的是当前画布色，切主题时同步
-        var bgInp = document.getElementById('opt-bg');
-        if (bgInp)
+        /* 用户没自定义背景时才套主题色；自定义过就保留，避免切主题把选好的色冲掉 */
+        if (!this.settings.bgCustom)
         {
-            bgInp.value = light ? '#eef1f5' : '#0d1117';
+            this.settings.bg = light ? [0.933, 0.945, 0.961] : [0.051, 0.067, 0.090];
+            var bgInp = document.getElementById('opt-bg');
+            if (bgInp) { bgInp.value = light ? '#eef1f5' : '#0d1117'; }
         }
 
         // 网格线与 ghost 叠加都是 WebGL 画的，跟着主题走

@@ -1479,7 +1479,6 @@
         $('p-opacity-val').textContent = layer.opacity.toFixed(2);
 
         $('p-pointsize').value = layer.pointSize;
-        $('p-pointsize-val').textContent = String(layer.pointSize);
 
         var pcm = layer.pointColorMode;
         if (pcm === 2 && !layer.data.normals) { pcm = 0; }
@@ -2557,7 +2556,10 @@
          * 清理必须在这里统一做 —— 这些分支都到不了下面的预览调用，
          * 残留的 previewMat 会让渲染再乘一次。配准结束时算出的增量经常
          * 正好是单位阵，走的正是最早那条 return。 */
-        if (!lay || !m || isIdentityMat(m) || !isRigidMat(m) ||
+        /* 预览开关：取消勾选后矩阵改动不再反映到视图（矩阵本身仍可编辑/应用）。
+         * previewEnabled() 早已定义却从未被调用，导致该开关形同虚设。 */
+        var noPreview = !previewEnabled();
+        if (!lay || !m || noPreview || isIdentityMat(m) || !isRigidMat(m) ||
             (appliedMat && matSame(m, appliedMat)))
         {
             if (lay) { clearGpuPreview(lay); }
@@ -4235,6 +4237,78 @@
         return Math.max(lo, Math.min(hi, n));
     }
 
+    /* 参数读取统一规则：
+     * 用户没改过 → 用推荐值并写回输入框（界面显示的就是真实生效值）；
+     * 用户改过 → 严格用用户输入，不再被任何自动推荐覆盖。
+     * 打标在参数 input 事件里完成（见 bindParamUserSet）。 */
+    function paramValue(id, recommended, dft)
+    {
+        var el = $(id);
+        if (!el) { return recommended; }
+        if (el.dataset && el.dataset.userSet === '1')
+        {
+            var v = parseFloat(el.value);
+            return isFinite(v) ? v : (dft === undefined ? recommended : dft);
+        }
+        el.value = String(recommended);
+        if (el.dataset) { delete el.dataset.userSet; }
+        return recommended;
+    }
+
+    /* 给所有配准参数打"用户已修改"标记 */
+    function bindParamUserSet()
+    {
+        ['icp-iter', 'icp-sample', 'icp-angle', 'icp-maxdist'].forEach(function (id)
+        {
+            var el = $(id);
+            if (!el) { return; }
+            el.addEventListener('input', function ()
+            {
+                if (el.dataset) { el.dataset.userSet = '1'; }
+            });
+        });
+    }
+
+    /* 所有数值控件：悬停时滚轮增减（上滚增、下滚减），尊重 min/max/step。
+     * 覆盖 range 滑块、number 数值框，以及带 data-min/step 的文本数值框。
+     * preventDefault 防止页面跟着滚动。 */
+    function bindNumberWheel()
+    {
+        var sels = 'input[type="range"], input[type="number"], input[data-min]';
+        var inputs = document.querySelectorAll(sels);
+        for (var i = 0; i < inputs.length; i++)
+        {
+            (function (el)
+            {
+                el.addEventListener('wheel', function (e)
+                {
+                    var minAttr = el.getAttribute('data-min') || el.min;
+                    var maxAttr = el.getAttribute('data-max') || el.max;
+                    var stepAttr = el.getAttribute('data-step') || el.step;
+                    var step = parseFloat(stepAttr);
+                    if (!isFinite(step) || step <= 0) { step = 1; }
+                    var cur = parseFloat(el.value);
+                    if (!isFinite(cur)) { cur = parseFloat(minAttr); }
+                    if (!isFinite(cur)) { cur = 0; }
+                    var next = cur + (e.deltaY < 0 ? step : -step);
+                    var mn = parseFloat(minAttr), mx = parseFloat(maxAttr);
+                    if (isFinite(mn)) { next = Math.max(mn, next); }
+                    if (isFinite(mx)) { next = Math.min(mx, next); }
+                    /* 按 step 对齐到网格，避免浮点累积误差（0.1+0.1…） */
+                    next = Math.round(next / step) * step;
+                    if (isFinite(mn)) { next = Math.max(mn, next); }
+                    if (isFinite(mx)) { next = Math.min(mx, next); }
+                    var str = String(Math.round(next * 1e6) / 1e6);
+                    if (str === el.value) { e.preventDefault(); return; }
+                    el.value = str;
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                    e.preventDefault();
+                }, { passive: false });
+            })(inputs[i]);
+        }
+    }
+
     /* ---------------- ICP 终止 ----------------
      * 运行中再点一次「运行 ICP」即终止；Esc 也走同一条路。
      *
@@ -4537,46 +4611,39 @@
             catch (eNrm) { /* 法向计算失败则保留透传值或 null，走点到点兜底 */ }
         }
 
-        var maxIter = clampInt($('icp-iter').value, 1, 200, 50);
-        /* 把实际生效值写回输入框：输入超出范围时被钳制，界面显示的就是真实值 */
-        if ($('icp-iter').value !== String(maxIter)) { $('icp-iter').value = maxIter; }
-        var samplePct = clampInt($('icp-sample').value, 1, 100, 100);
+        /* 先算数据量/尺度，用于生成推荐参数 */
+        var AUTO_SAMPLE_MAX = 74000;   // 单轮迭代工作点上限（实测 7.4 万 ≈ 215ms/轮）
+        var nSrcPts = Math.floor(moving.pos.length / 3);
+        var diag0 = 0;
+        var db0 = refLay.data ? refLay.data.bbox : null;
+        if (db0 && db0.min && db0.max)
+        {
+            var d0x = db0.max[0] - db0.min[0], d0y = db0.max[1] - db0.min[1],
+                d0z = db0.max[2] - db0.min[2];
+            diag0 = Math.sqrt(d0x * d0x + d0y * d0y + d0z * d0z);
+        }
+
+        /* 推荐值：没改过界面参数时用它们，并写回输入框（界面=真实值）；
+         * 用户改过的参数一律用用户输入，不再被自动推荐覆盖。 */
+        var recSamplePct = nSrcPts > AUTO_SAMPLE_MAX
+            ? Math.max(1, Math.round(AUTO_SAMPLE_MAX / nSrcPts * 100)) : 100;
+        var recIter = 50;
+        var recAngle = 30;
+        var recMaxDist = diag0 > 0 ? Math.max(1, Math.round(diag0 * 0.05)) : 10;
+
+        var maxIter = clampInt(paramValue('icp-iter', recIter, 50), 1, 200, 50);
+        var samplePct = clampInt(paramValue('icp-sample', recSamplePct, 100), 1, 100, 100);
         var sampleRatio = samplePct / 100;
-        var angleDeg = parseFloat($('icp-angle').value);
-        if (!isFinite(angleDeg)) { angleDeg = 30; }
+        var angleDeg = parseFloat(paramValue('icp-angle', recAngle, 30));
+        if (!isFinite(angleDeg)) { angleDeg = recAngle; }
         angleDeg = Math.max(0, Math.min(180, angleDeg));
         var thresh = Math.cos(angleDeg * Math.PI / 180);
-        var maxDist = parseFloat($('icp-maxdist').value);
-        if (!isFinite(maxDist) || maxDist < 0) { maxDist = 10; }
+        var maxDist = parseFloat(paramValue('icp-maxdist', recMaxDist, 10));
+        if (!isFinite(maxDist) || maxDist < 0) { maxDist = recMaxDist; }
         var tol = 1e-7;
 
-        /* 数据量大时给出采样推荐值，并直接写回界面 —— 参数框显示的就是
-         * 实际使用的比例，不会出现"界面 100% 但内部偷偷采样"的错位。
-         * 只在用户设了 100% 时才推荐；自己填过的值不覆盖。 */
-        /* 单轮迭代的工作点上限。
-         *
-         * 演进：20 万 → 12 万 → 7.4 万。
-         * 12 万在 24.7 万点的数据上取到 49%（约 10.9 万参与点），
-         * 单轮实测 317ms —— 这一块是配准期间最大的帧冻结来源
-         * （实测最大帧间隔 833ms、p95 300ms）。
-         * 收紧到 7.4 万（约 30%）后单轮降到 ~215ms，精度实测基本不变
-         * （历史数据：参与点 1774 → 1750 时最终 RMS 仅差 0.01）。
-         *
-         * 用户显式设过比例（<100%）时不会被这里覆盖，见下面的 if 条件。 */
-        var AUTO_SAMPLE_MAX = 74000;
-        var nSrcPts = Math.floor(moving.pos.length / 3);
-        var sampleNote = '';
-
-        if (samplePct >= 100 && nSrcPts > AUTO_SAMPLE_MAX)
-        {
-            var recPct = Math.max(1, Math.round(AUTO_SAMPLE_MAX / nSrcPts * 100));
-            var sEl = $('icp-sample');
-            if (sEl) { sEl.value = String(recPct); }
-
-            samplePct = recPct;
-            sampleRatio = recPct / 100;
-            sampleNote = '\n采样已按数据量（' + nSrcPts + ' 点）调整为 ' + recPct + '%';
-        }
+        var sampleNote = (nSrcPts > AUTO_SAMPLE_MAX)
+            ? '\n采样按数据量（' + nSrcPts + ' 点）推荐 ' + recSamplePct + '%' : '';
 
 
         var info = $('icp-info');
@@ -4627,16 +4694,25 @@
         {
             /* sample_size 与 delta 必须匹配：球壳半宽 2·delta 要大于采样间距 1/√sample_size，
              * 否则点对为空、算法空转。delta 按数据尺度 diag×0.02（实测 844mm→16.9mm 成功）。 */
+            /* 4PCS 采样点数跟随界面「采样%」：此前固定 2500，用户改采样%后
+             * 粗配准完全不受影响。100% → 2500，50% → 1250；
+             * 下限 800——四点基从 sample_size 点里取，太少（如 200）几乎凑不出
+             * 共面四边形，粗配准会空转。注意 LCP 打分用的是独立的 20000 点
+             * 密集评分树（evalDense），不受此采样点数影响。 */
+            var coarseSample = Math.max(800, Math.round(2500 * sampleRatio));
             coarseOpts = {
-                sample_size: 2500,
+                sample_size: coarseSample,
                 delta: Math.max(1, Math.min(60, (diag > 0 ? diag * 0.02 : 3.0))),
-                overlap_estimation: 0.2,
+                /* 0.35 是常见配准场景的中位估计；默认迭代次数 100（用户指定，
+                 * 与 K_MAX_TRIALS 一致），优先保证交互速度。
+                 * terminate_threshold=0.98 保证搜到好解立即停，不会每次都跑满预算。 */
+                overlap_estimation: 0.35,
                 /* 0.85 会被 180° 翻转载具骗停；0.98 更严格。 */
                 terminate_threshold: 0.98,
                 max_time_seconds: 8,
-                /* 预算：进入 Worker 后不再阻塞渲染，仍保持适中值避免无谓耗时。 */
-                maxTrials: 60,
-                pairLimit: 10000,
+                /* 默认 100 次（与 K_MAX_TRIALS 一致），max_time_seconds 兜底防止长跑。 */
+                maxTrials: 100,
+                pairLimit: 20000,
                 maxCongruent: 400,
                 batch: 1,
                 preview: true
@@ -5132,6 +5208,24 @@
 
         function stepIcp()
         {
+        /* 兜底：粗配准"未找到更优位姿"后仍要继续精配准（单位阵初值）。
+         * 若此时 solver 还是 null（例如 Worker 回退时序、KD 树未就绪），
+         * 先尝试重建一次，而不是直接终止——多数情况下能救回来。 */
+        if (!solver)
+        {
+            try { solver = buildMainSolver(); } catch (e4) { solver = null; }
+            if (!solver)
+            {
+                icpRunSeq++;
+                finishIcpRun();
+                var reason = (!moving.pos || !moving.pos.length || !fixed.pos || !fixed.pos.length)
+                    ? '点集为空' : '无法建立最近邻结构（数据不足）';
+                setInfo('精配准无法启动：' + reason + '，数据保持原位', false, 'fail');
+                if (info) { info.textContent = '精配准失败：' + reason; }
+                return;
+            }
+            setInfo('精配准求解器就绪，继续计算…', false, 'warn');
+        }
         /* 第一次进这里说明粗配准（含候选验证）已经结束 */
         if (!tCoarseEnd) { tCoarseEnd = nowMs(); }
 
@@ -5273,6 +5367,10 @@
 
             if (phase === 'coarse') { stepCoarse(); return; }
             if (phase === 'verify') { stepVerify(); return; }
+            /* Worker 接管精配准时 solver 不会在主线程构建；
+             * 粗配准/验证阶段已排队的 tick 若落到这里，必须直接跳过，
+             * 否则会误判"solver 未初始化"而终止整次配准。 */
+            if (phase === 'icp' && getIcpWorker()) { return; }
             stepIcp();
         }
 
@@ -6591,8 +6689,8 @@
         if (dropHint)
         {
             dropHint.textContent = single
-                ? '拖拽 STL / OBJ / PLY / 点云文件到窗口任意位置（导入公共场景）'
-                : '拖拽 STL / OBJ / PLY / 点云文件到左半屏（左侧 A）或右半屏（右侧 B）';
+                ? '拖拽Mesh或点云到窗口任意位置'
+                : '拖拽 Mesh或点云左侧右侧';
         }
 
         $('btn-single').textContent = single ? '双窗' : '单窗';
@@ -7170,7 +7268,6 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.pointSize = parseFloat(this.value);
-            $('p-pointsize-val').textContent = String(l.pointSize);
             app.markDirty();
         });
 
@@ -8265,6 +8362,12 @@
         $('opt-lightfollow').addEventListener('change', function ()
         {
             app.settings.lightFollow = this.checked;
+            /* 跟随相机时方位/俯仰不参与光照，置灰避免误以为参数无效 */
+            ['opt-lightaz', 'opt-lightel'].forEach(function (id)
+            {
+                var el = $(id);
+                if (el) { el.disabled = !!app.settings.lightFollow; }
+            });
             app.markDirty();
         });
 
@@ -8285,7 +8388,15 @@
         $('opt-bg').addEventListener('input', function ()
         {
             app.settings.bg = hexToRgb(this.value);
+            app.settings.bgCustom = true;   /* 用户自定义背景，切主题时不再覆盖 */
             app.markDirty();
+        });
+
+        /* 初始化时同步一次光照滑块禁用态 */
+        ['opt-lightaz', 'opt-lightel'].forEach(function (id)
+        {
+            var el = $(id);
+            if (el) { el.disabled = !!app.settings.lightFollow; }
         });
     }
 
@@ -8447,6 +8558,9 @@
             {
                 panels[j].classList.toggle('tab-hidden', panels[j].getAttribute('data-tab') !== name);
             }
+            /* 切换到数据对齐时变换矩阵默认折叠：矩阵编辑是低频操作，
+             * 展平会挤掉上方的配准控件（N-N / ICP）。用户可点标题展开。 */
+            if (name === 'xform' && setMatrixOpen) { setMatrixOpen(false); }
             syncTabPanelMax();
         }
 
@@ -8558,6 +8672,8 @@
         }
 
         bindSideTabs();
+        bindParamUserSet();   /* 参数"用户已修改"标记（推荐值/用户值分离） */
+        bindNumberWheel();    /* 所有数值控件：悬停滚轮增减 */
         global.addEventListener('resize', syncTabPanelMax);
 
         // 首次布局可能还没算完（sidebar.clientHeight 为 0 时会退化到 min-height），

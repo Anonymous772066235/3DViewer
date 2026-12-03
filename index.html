@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.3" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.3" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.3" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.3" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.3" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.3" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.4" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.4" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.4" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.4" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.4" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.4" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -249,19 +249,19 @@
                             <label>元素</label>
                             <div class="chk-grid">
                                 <label><span>面片</span><input type="checkbox" id="p-faces" /></label>
-                                <label><span>线框</span><input type="checkbox" id="p-wire" /></label>
-                                <label><span>顶点</span><input type="checkbox" id="p-verts" /></label>
-                                <label title="只被一个三角形使用的边（开放边界）；封闭模型应无边界"><span>边界</span><input type="checkbox" id="p-boundary" /></label>
+                                <label><span>线框 <i class="kbd">W</i></span><input type="checkbox" id="p-wire" /></label>
+                                <label><span>顶点 <i class="kbd">V</i></span><input type="checkbox" id="p-verts" /></label>
+                                <label title="只被一个三角形使用的边（开放边界）；封闭模型应无边界"><span>边界 <i class="kbd">B</i></span><input type="checkbox" id="p-boundary" /></label>
                             </div>
                         </div>
                         <div class="prop-row" data-prop="mesh">
                             <label>顶点大小</label>
-                            <input type="range" id="p-vsize" min="1" max="16" step="0.5" />
+                            <input type="range" id="p-vsize" min="1" max="16" step="0.5" title="与下方「点大小」同步：控制所有点（顶点/点云）的显示尺寸" />
                             <span class="val" id="p-vsize-val">3</span>
                         </div>
                         <div class="prop-row inline3" data-prop="mesh">
                             <label>面法向</label>
-                            <label class="inline"><span>显示</span><input type="checkbox" id="p-normals" /></label>
+                            <label class="inline"><span>显示 <i class="kbd">N</i></span><input type="checkbox" id="p-normals" /></label>
                             <input type="range" id="p-normallen" min="0.1" max="6" step="0.1" title="法向长度（相对平均边长）" />
                             <span class="val" id="p-normallen-val">1.0</span>
                         </div>
@@ -271,7 +271,7 @@
                         <div class="group-title">显示（点云）</div>
                         <div class="prop-row inline3" data-prop="points">
                             <label>法向</label>
-                            <label class="inline"><span>显示</span><input type="checkbox" id="p-points-normals" /></label>
+                            <label class="inline"><span>显示 <i class="kbd">N</i></span><input type="checkbox" id="p-points-normals" /></label>
                             <button id="p-points-calc-normals" class="mini" title="计算点云法向">计算</button>
                         </div>
                         <div class="prop-row inline3" data-prop="points">
@@ -304,8 +304,8 @@
                         </div>
                         <div class="prop-row" data-prop="points">
                             <label>点大小</label>
-                            <input type="range" id="p-pointsize" min="1" max="24" step="0.5" />
-                            <span class="val" id="p-pointsize-val">3</span>
+                            <input type="number" id="p-pointsize" min="1" max="24" step="0.5"
+                                   value="3" title="数值框：悬停后滚轮增减，范围 1–24" />
                         </div>
                     </div>
 
@@ -412,8 +412,8 @@
                             <button id="btn-theme" title="切换深色 / 浅色主题（快捷键 T）">浅色</button>
                         </div>
                         <div class="row chk2">
-                            <label><span>地面网格</span><input type="checkbox" id="opt-grid" /></label>
-                            <label><span>坐标轴</span><input type="checkbox" id="opt-axes" checked /></label>
+                            <label><span>地面网格 <i class="kbd">G</i></span><input type="checkbox" id="opt-grid" /></label>
+                            <label><span>坐标轴 <i class="kbd">A</i></span><input type="checkbox" id="opt-axes" checked /></label>
                         </div>
                         <div class="row">
                             <span class="k">背景</span>
@@ -520,10 +520,10 @@
             </div>
 
                         <div class="xform-icp-params">
-                <label class="param"><span>迭代</span><input id="icp-iter" type="text" value="50" title="最大迭代次数，默认 50，可设 1-200"></label>
-                <label class="param"><span>采样%</span><input id="icp-sample" type="text" value="100" title="随机下采样百分比，100 = 全量"></label>
-                <label class="param"><span>角度°</span><input id="icp-angle" type="text" value="30" title="法向夹角超过该值的对应点丢弃"></label>
-                <label class="param"><span>距离</span><input id="icp-maxdist" type="text" value="10" title="对应点距离上限，超过则丢弃；0 = 自动"></label>
+                <label class="param"><span>迭代</span><input id="icp-iter" type="text" value="50" data-min="1" data-max="200" data-step="1" title="最大迭代次数（悬停滚轮可调，1-200）"></label>
+                <label class="param"><span>采样%</span><input id="icp-sample" type="text" value="100" data-min="1" data-max="100" data-step="1" title="下采样百分比，100 = 全量（悬停滚轮可调）"></label>
+                <label class="param"><span>角度°</span><input id="icp-angle" type="text" value="30" data-min="0" data-max="180" data-step="1" title="法向夹角阈值（悬停滚轮可调，0-180）"></label>
+                <label class="param"><span>距离</span><input id="icp-maxdist" type="text" value="10" data-min="0" data-step="1" title="对应点距离上限，0 = 自动（悬停滚轮可调）"></label>
             </div>
             <div class="xform-actions xform-reg-actions">
                 <button id="icp-run" class="primary">运行 ICP</button>
@@ -549,7 +549,7 @@
             <div class="view-tag left" id="tag-left">左侧 (A)</div>
             <div class="view-tag right" id="tag-right">右侧 (B)</div>
             <div id="split-line"></div>
-            <div id="drop-hint">拖拽 STL / OBJ / PLY / 点云文件到左屏（A）或右屏（B）</div>
+            <div id="drop-hint">拖拽Mesh或点云文件到左侧或右侧</div>
 
             <!-- 每个视口右下角的比例尺 + 像素尺寸；由 App.updateScaleHud() 按 rect 定位 -->
             <div class="scale-hud" id="scale-hud-0">
@@ -824,14 +824,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.3"></script>
-    <script src="js/worker_io.js?v=1.0.5.3"></script>
-    <script src="js/algo.js?v=1.0.5.3"></script>
-    <script src="js/render.js?v=1.0.5.3"></script>
+    <script src="js/core.js?v=1.0.5.4"></script>
+    <script src="js/worker_io.js?v=1.0.5.4"></script>
+    <script src="js/algo.js?v=1.0.5.4"></script>
+    <script src="js/render.js?v=1.0.5.4"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.3"></script>
-    <script src="js/ui.js?v=1.0.5.3"></script>
-    <script src="js/app.js?v=1.0.5.3"></script>
+    <script src="js/optimize.js?v=1.0.5.4"></script>
+    <script src="js/ui.js?v=1.0.5.4"></script>
+    <script src="js/app.js?v=1.0.5.4"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

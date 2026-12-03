@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `1.0.5.3` |
+| 当前版本 | `1.0.5.4` |
 | 记录范围 | 2026-10-21（项目起点）→ 2026-12-01 |
 | 版本号规则 | 在 `git` 最新提交版本的基础上**末位 +1，逢十进一**；`index.html` 的 `?v=` 同步更新以强制刷新缓存 |
 | 数据来源 | 文件创建/修改时间戳（实测）+ `index.html` 版本号 + 会话改动记录 |
@@ -119,7 +119,38 @@
   `onAfterRender` 写完标签位置后走 `renderHudNow()` 同帧绘制并取消待执行 rAF，消除拖影与延迟。
   **拾取窗修复**：快照区分 `renderable`（布局可见）与 `visible`（自身有绘制内容），
   `#pick-list` 等纯布局容器不再导致整棵子树被跳过；拾取窗/选点表拖动改同帧绘制。
-- `index.html` 全部 `?v=` 与 CHANGELOG 表头统一 `1.0.5.3`。
+
+## 1.0.5.4：HUD 健壮性 / 快捷键 / 配准参数 / 数值控件（2026-12-03）
+
+- **HUD 健壮性**：`visibilitychange` 兜底（后台 rAF 停发导致 `_hudRaf` 永久非零、HUD 停更）；
+  视角立方体 hover 同步 HUD；配准表格动态创建改 view-area capture scroll 委托；
+  截图去掉重复 HUD 绘制；清理 onclone/html2canvas/getDisplayMedia 过时注释。
+- **HUD 文字居中**：单行文本统一 `textBaseline='middle'` + 内容区中心（旧版固定 top + line-height
+  估算导致角标/按钮/拖拽提示偏下）；`#drop-hint`/`.pick-head span` 改 flex 居中。
+- **视角器与像素尺寸**：`#axis-cube` 上移到 `bottom:34px`，像素尺寸标签从视角器右侧改到正下方
+  （左对齐 12px），避免视口尺寸变化时重叠。
+- **快捷键**：属性面板控件（checkbox/select/range）聚焦时 P/W/N 等仍生效，仅文本框打字时暂停；
+  select 字母 type-ahead 与快捷键共存（匹配选项时让位，不匹配时触发快捷键）；日期时间类输入
+  补全打字保护；属性面板显示项加内联 kbd 标记（W/V/B/N/G/A），帮助浮层补生效范围说明。
+- **数据对齐面板**：切到该 tab 时变换矩阵默认折叠（矩阵编辑低频，展平会挤掉 N-N/ICP 控件）；
+  点标题可展开，切走再回来重新折叠。
+- **配准可靠性**：粗配准后排队 tick 误入 `stepIcp` 导致"求解器初始化失败"误报终止——
+  Worker 接管时跳过排队 tick；null 兜底改为先重建再失败并给出明确原因。
+- **4PCS 参数**：默认迭代次数 100（`K_MAX_TRIALS` 与 UI `maxTrials` 一致）；
+  采样点数下限 800 并跟随界面采样%（`2500×ratio`，实测 50%→1250/25%→625）；
+  `overlap_estimation` 0.2→0.35、`pairLimit` 恢复 20000；baseline 饱和时自适应收紧 delta
+  恢复区分力；修正注释（LCP 打分用独立 20000 点 evalDense，不受 sample_size 影响）。
+- **配准参数系统**：推荐值/用户值分离（`paramValue()` + `bindParamUserSet()`——未改过用推荐值并
+  写回界面，改过则打 `data-user-set` 锁定用户值）；实测四个参数（迭代/采样/角度/距离）均原样
+  传入 Worker solve。
+- **数值控件**：点大小从滑块改为数值框；新增 `bindNumberWheel()`，所有 range/number/带 data-min
+  的文本框支持悬停滚轮增减（按 step 对齐、min/max 钳制、防页面滚动）；ICP 参数框加 data-min/max/step。
+- **全量配置项连通性**：`xform-preview-on` 预览开关此前完全失效（`previewEnabled()` 死代码），
+  现真正控制预览；主题切换保留用户自定义背景（`bgCustom`）；光照跟随时置灰方位/俯仰滑块；
+  `p-vsize` 加共享说明。
+- **UI 审计**：新增 `scripts/check_ui.py`（CDP 全量点击与功能审计，不入库）；实测 9/9 PASS，
+  另验证快捷键 5/5、数值滚轮 7/7、参数传递 2/2、4PCS=100 等。
+- `index.html` 全部 `?v=` 与 CHANGELOG 表头统一 `1.0.5.4`。
 
 ---
 

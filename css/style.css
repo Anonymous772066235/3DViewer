@@ -484,6 +484,18 @@ button.danger-btn:hover {
     padding: 3px 5px;
 }
 
+.prop-row input[type="number"] {
+    flex: 0 0 72px;
+    width: 72px;
+    font-family: inherit;
+    font-size: 12px;
+    color: var(--text);
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    padding: 3px 5px;
+}
+
 .prop-row input[type="range"] {
     flex: 1 1 auto;
     min-width: 0;
@@ -639,7 +651,7 @@ button.mini {
 
 #gl {
     display: block;
-    position: absolute;   /* 与截图 onclone 里替换的 <img> 同定位，避免布局盒变化 */
+    position: absolute;   /* 铺满 view-area，与 HUD canvas 对齐 */
     left: 0;
     top: 0;
     width: 100%;
@@ -766,6 +778,10 @@ body.split-dragging {
     font-size: 12px;
     background: rgba(16, 19, 26, .5);
     pointer-events: none;
+    /* HUD 按 computed style 绘制：flex 居中才能真正上下左右居中 */
+    display: flex;
+    align-items: center;
+    justify-content: center;
     text-align: center;
 }
 
@@ -1129,7 +1145,7 @@ button.active:hover {
 #axis-cube {
     position: absolute;
     left: 12px;
-    bottom: 12px;
+    bottom: 34px;   /* 上移给下方的像素尺寸标签留位置（标签在立方体正下方） */
     width: 96px;
     height: 96px;
     z-index: 4;
@@ -1303,6 +1319,10 @@ button.danger:hover {
 .pick-head span {
     flex: 1 1 auto;
     font-weight: 600;
+    /* HUD 按 computed style 绘制：flex 居中才能让标题文字上下居中 */
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
 }
 
 .pick-row {
@@ -1405,6 +1425,20 @@ button.danger:hover {
     color: var(--dim);
     white-space: nowrap;
     pointer-events: none;
+}
+
+/* 属性面板等处的内联快捷键标记（如「线框 W」） */
+.kbd {
+    display: inline-block;
+    margin-left: 3px;
+    padding: 0 4px;
+    font: 600 10px/1.5 ui-monospace, Menlo, Consolas, monospace;
+    font-style: normal;
+    color: var(--dim);
+    background: var(--bg-soft);
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    vertical-align: 1px;
 }
 
 .menu button:hover {
@@ -2905,7 +2939,7 @@ html.theme-light #p-sfhist.sf-ruler {
     --mark-halo: rgba(53, 208, 208, .22);
 
     position: absolute;
-    transform: translate(-50%, -50%);   /* 上抬 14px 由 JS 写入 top 完成，避免 html2canvas 不解析 calc() */
+    transform: translate(-50%, -50%);   /* 上抬 14px 由 JS 写入 top 完成，便于 HUD 精确复刻 */
     display: flex;
     align-items: center;
     height: 17px;
@@ -3746,6 +3780,15 @@ button.primary:disabled {
 .keyhelp-t td:first-child {
     width: 108px;
     padding-right: 10px;
+}
+
+.keyhelp-note {
+    margin: 12px 0 0;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
+    font-size: 11px;
+    line-height: 1.6;
+    color: var(--dim);
 }
 
 #keyhelp kbd {

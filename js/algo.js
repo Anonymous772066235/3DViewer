@@ -3351,8 +3351,9 @@ function pickCandidates(layer, eye, dir, tri)
     var K_MIN_NUMBER_OF_TRIALS = 4;
 
     /* 浏览器里的硬上限：无论外部传多少，尝试次数都不超过这个值。
-     * 官方公式对 overlay=0.2 会算出 2 万量级，那在交互场景里不可接受。 */
-    var K_MAX_TRIALS = 200;
+     * 官方公式对 overlay=0.2 会算出 2 万量级，那在交互场景里不可接受。
+     * 默认 100 次（用户指定）：优先保证交互速度；max_time_seconds 另有兜底。 */
+    var K_MAX_TRIALS = 100;
     var K_SMALL_ERROR = 0.00001;
     var K_DIAMETER_FRACTION = 0.3;
     var K_BASE_TOO_SMALL = 0.2;
@@ -3895,6 +3896,8 @@ function pickCandidates(layer, eye, dir, tri)
             : K_MAX_TRIALS;
 
         if (this.numberOfTrials > cap) { this.numberOfTrials = cap; }
+        /* 公式估值（可能在下方 delta 自适应收缩前算出）；收缩后不再重算，
+         * 因为已 cap 到上限 600，重算仍受同一上限约束。 */
         this.formulaTrials = this.numberOfTrials;
 
         this.currentTrial = 0;
@@ -3907,6 +3910,19 @@ function pickCandidates(layer, eye, dir, tri)
          * 后续任何候选必须严格超过它才会被采纳 —— 这就是
          * "算出来的还不如原始位姿就直接用原始位姿" 的实现方式。 */
         this.bestLCP = this.verify(IDENT4);
+        /* 自适应收紧 delta：若原始位姿（质心对齐后）的 LCP 已经饱和到接近 1，
+         * 说明 delta 相对数据太宽松，任何候选都无法"严格超过"它 ——
+         * 表现为「粗配准未找到更优位姿」高频出现，而实际姿态并未对齐。
+         * 逐步把 delta 减半重算 baseline，直到它有区分力（<0.9）或触到下限。 */
+        var shrink = 0;
+        while (this.bestLCP >= 0.9 && this.deltaN > 1e-6 && shrink < 6)
+        {
+            this.deltaN *= 0.5;
+            this.distFactorN = DISTANCE_FACTOR * this.deltaN;
+            this.bestLCP = this.verify(IDENT4);
+            shrink++;
+        }
+        this.deltaShrunk = shrink;
         this.baselineLCP = this.bestLCP;
 
         return true;
