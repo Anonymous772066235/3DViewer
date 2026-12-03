@@ -177,6 +177,9 @@
         }
         ensureOverlay();
         mode = m;
+        /* 裁剪栏显隐/选区形状由 DOM 承担，HUD 模式下需同步重绘 */
+        var aa = app();
+        if (aa && aa.scheduleHud) { aa.scheduleHud(); }
 
         if (!m)
         {

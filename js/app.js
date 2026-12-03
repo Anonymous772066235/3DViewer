@@ -245,6 +245,9 @@
         if (visible('modal')) { click('modal-cancel'); return true; }
         if (visible('normdlg')) { click('norm-cancel'); return true; }
         if (visible('typedlg')) { click('type-cancel'); return true; }
+        if (visible('memdlg')) { click('mem-cancel'); return true; }
+        if (visible('errdlg')) { click('err-close'); return true; }
+        if (visible('coldlg')) { click('col-cancel'); return true; }
 
         if (global.document.querySelector('.menu:not(.hidden)')) { global.document.body.click(); return true; }
 
@@ -298,6 +301,7 @@
         var willOpen = el.classList.contains('hidden');
         el.classList.toggle('hidden', !willOpen);
         if (willOpen) { renderHelp(); }
+        if (global.MV.app && global.MV.app.scheduleHud) { global.MV.app.scheduleHud(); }
     }
 
     function renderHelp()
@@ -381,7 +385,8 @@
 
         /* 按住不放不重复触发；确认框打开时快捷键一律不响应 */
         if (e.repeat) { return; }
-        if (visible('modal') || visible('normdlg') || visible('typedlg')) { return; }
+        if (visible('modal') || visible('normdlg') || visible('typedlg') ||
+            visible('memdlg') || visible('errdlg') || visible('coldlg')) { return; }
         if (inEditable(e)) { return; }
 
         for (var i = 0; i < KEYS.length; i++)
@@ -868,6 +873,9 @@
         // 首次测量（此时可能尚未布局完成，ResizeObserver 首帧回调会再修正一次）
         this.resize();
 
+        // 视口 HUD：覆盖层 canvas 化，截图即合成 WebGL+HUD
+        if (this.initHud) { this.initHud(); this._hudReady = true; }
+
         // 左下角视角立方体：点击面切换视角
         this.cubeCanvas = document.getElementById('axis-cube');
         if (this.cubeCanvas)
@@ -985,7 +993,7 @@
 
     App.prototype.loadFromUrl = async function (url, slot, nameHint)
     {
-        global.MV.ui.setProgress(true, '下载 ' + url, 0);
+        global.MV.ui.setProgress(true, '下载 ' + url, 0, 'download');
         try
         {
             var tDl = global.MV.ui.nowMs();
@@ -1002,8 +1010,9 @@
             var name = nameHint || decodeURIComponent((url.split('/').pop() || 'model').split('?')[0]);
             var file = new global.File([buf], name);
             file._downloadMs = file_dl;
+            global.MV.ui.setProgress(false, '', undefined, 'download');
 
-            // 记录完整访问地址（浏览器能拿到的最接近“绝对路径”的信息）
+            // 记录完整访问地址（浏览器能拿到的最接近"绝对路径"的信息）
             try
             {
                 file.sourceUrl = new global.URL(url, global.location.href).href;
@@ -1017,7 +1026,8 @@
         }
         catch (err)
         {
-            global.MV.ui.setProgress(false, '');
+            global.MV.ui.setProgress(false, '', undefined, 'download');
+            global.MV.ui.setProgress(false, '', undefined, 'load');
             global.MV.ui.setInfo('URL 载入失败: ' + err.message +
                 '（file:// 下无法读取本地文件，请用 serve.bat 启动本地服务）', false, 'fail');
         }
@@ -1062,6 +1072,8 @@
                 this.renderFrame();
                 this.dirty = false;
             }
+            /* 视口尺寸变了 HUD 也要跟着重排（角标/比例尺/面板位置） */
+            if (this.scheduleHud) { this.scheduleHud(); }
         }
     };
 
@@ -1709,8 +1721,10 @@
                 boundaryColorRgb: global.MV.util.hexToRgb('#ff2d55'),
                 opacity: 1,
                 pointSize: 3,
-                // 有标量场时默认用标量场（彩虹）着色，否则单色
-                pointColorMode: (data.kind === 'points' && data.scalars && data.scalars.length > 0) ? 5 : 0,
+                /* 默认着色：有标量场→彩虹(5)；否则有顶点色→顶点色(4)；再否则单色(0)。
+                 * 之前忽略 colors 导致带 RGB 的 PLY 导入后默认看不到颜色。 */
+                pointColorMode: (data.kind === 'points' && data.scalars && data.scalars.length > 0)
+                    ? 5 : (data.colors ? 4 : 0),
                 sfIndex: 0,
                 sfMin: null,
                 sfMax: null,
@@ -3028,7 +3042,7 @@
             }
             catch (err)
             {
-                global.MV.ui.setProgress(false, '');
+                global.MV.ui.setProgress(false, '', undefined, 'load');
                 if (err && err.message === '__abort__')
                 {
                     global.MV.ui.setInfo('已取消载入', false, 'warn');
@@ -3040,7 +3054,7 @@
         }
 
         this.loading = false;
-        global.MV.ui.setProgress(false, '');
+        global.MV.ui.setProgress(false, '', undefined, 'load');
         global.MV.ui.refreshUI();
         this.markDirty();
 
@@ -3057,7 +3071,7 @@
 
     /* 尽量补全本地文件在磁盘上的绝对路径：
        浏览器拿不到 File 的真实路径，若本机跑着 serve.py / bridge，
-       就按“文件名 + 大小”在本地数据目录下反查（命中才填，静默失败） */
+       就按"文件名 + 大小"在本地数据目录下反查（命中才填，静默失败） */
     App.prototype.locateSource = function (layer)
     {
         /* 只在「还没有路径」时反查。URL 载入也走这里 —— 用 ?url= 打开
@@ -3130,6 +3144,9 @@
         var UI = global.MV.ui;
         var tOpen = UI.nowMs();
         var dlMs = file._downloadMs || 0;
+        /* 仅用于日志区分"重开历史"；_recentLoading 会在本函数中段清空，
+         * 所以必须在开头保存。它不参与自动适应视图判据。 */
+        var logIsHistory = !!this._recentLoading;
         /* 自动适配视图的唯一判据（用户明确要求）：
          * **界面上完全没有显示数据**时才允许自动 fit。
          * 与数据来源无关（新导入 / 重开历史都一样），与单/双视图无关。
@@ -3143,7 +3160,7 @@
         var empty0 = shouldAutoFit;
         var empty1 = shouldAutoFit;
 
-        global.MV.ui.setProgress(true, '读取 ' + file.name, 0);
+        global.MV.ui.setProgress(true, '读取 ' + file.name, 0, 'load');
 
         var tParse = UI.nowMs();
         var parseOpts = {
@@ -3154,7 +3171,7 @@
         };
         var onParseProgress = function (frac, text)
         {
-            global.MV.ui.setProgress(true, (text || '读取中') + ' · ' + file.name, frac);
+            global.MV.ui.setProgress(true, (text || '读取中') + ' · ' + file.name, frac, 'load');
         };
 
         /* 解析 + 预处理都在 Worker 内完成；file:// 下回退主线程 */
@@ -3186,7 +3203,7 @@
 
         if (!data)
         {
-            global.MV.ui.setProgress(false, '');
+            global.MV.ui.setProgress(false, '', undefined, 'load');
             global.MV.ui.setInfo('已取消导入 ' + file.name, false, 'warn');
             this.loading = false;
             return;
@@ -3197,7 +3214,7 @@
         {
             var tPre = UI.nowMs();
             await self.preprocessMesh(data);
-            global.MV.ui.setProgress(true, '整理 ' + file.name, 0.95);
+            global.MV.ui.setProgress(true, '整理 ' + file.name, 0.95, 'load');
             data.preprocessMs = UI.nowMs() - tPre;
         }
 
@@ -3433,18 +3450,971 @@
         if (dlMs > 0) { segs.push('下载 ' + UI.fmtDur(dlMs)); }
         segs.push('解析 ' + UI.fmtDur(parseMs));
         segs.push('建层 ' + UI.fmtDur(buildMs));
-        UI.logTiming((fromRecent ? '载入（历史）' : '载入') + ' ' + file.name,
+        /* 仅用于日志区分"重开历史"，与自动适应视图判据无关（后者只看界面是否无可见数据） */
+        UI.logTiming((logIsHistory ? '载入（历史）' : '载入') + ' ' + file.name,
             allMs, segs.join(' / '), true);
 
         await new Promise(function (r) { setTimeout(r, 0); });
     };
 
+    /* ============ 视口 HUD：DOM/CSS 单一事实源 ============
+     * 样式只从 computed style 读取一次并缓存；截图 = WebGL + HUD。 */
+    var HUD_BOX_KEYS = [
+        'opacity', 'backgroundColor', 'backgroundImage', 'boxShadow',
+        'borderTopWidth', 'borderTopColor', 'borderRightWidth', 'borderRightColor',
+        'borderBottomWidth', 'borderBottomColor', 'borderLeftWidth', 'borderLeftColor',
+        'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'
+    ];
+    var HUD_STYLE_KEYS = HUD_BOX_KEYS.concat([
+        'display', 'visibility', 'overflowX', 'overflowY',
+        'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+        'color', 'fontStyle', 'fontVariant', 'fontWeight', 'fontSize', 'lineHeight', 'fontFamily',
+        'letterSpacing', 'textTransform', 'textAlign', 'textOverflow', 'whiteSpace', 'textShadow',
+        'alignItems'
+    ]);
+    var HUD_PSEUDO_KEYS = HUD_BOX_KEYS.concat([
+        'content', 'display', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
+        'marginLeft', 'marginTop', 'color', 'fontStyle', 'fontVariant', 'fontWeight',
+        'fontSize', 'lineHeight', 'fontFamily', 'textAlign', 'textShadow'
+    ]);
+
+    function hudCssLen(v, base)
+    {
+        if (v === null || v === undefined) { return null; }
+        var s = String(v).trim();
+        if (!s || s === 'auto' || s === 'normal' || s === 'none') { return null; }
+        if (s.charAt(s.length - 1) === '%') { return parseFloat(s) * base / 100; }
+        var n = parseFloat(s);
+        return isFinite(n) ? n : null;
+    }
+
+    function hudSplitTop(str, sep)
+    {
+        var out = [], depth = 0, quote = '', start = 0;
+        var s = String(str || '');
+        for (var i = 0; i < s.length; i++)
+        {
+            var c = s.charAt(i);
+            if (quote) { if (c === quote) { quote = ''; } continue; }
+            if (c === '"' || c === "'") { quote = c; continue; }
+            if (c === '(') { depth++; }
+            else if (c === ')') { depth--; }
+            else if (c === sep && depth === 0) { out.push(s.slice(start, i).trim()); start = i + 1; }
+        }
+        out.push(s.slice(start).trim());
+        return out;
+    }
+
+    function hudTakeColor(str)
+    {
+        var s = String(str || '');
+        var m = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(s);
+        if (m) { return { color: m[0], rest: s.replace(m[0], ' ') }; }
+        m = /(?:^|\s)([a-zA-Z]+)(?=\s|$)/.exec(s);
+        if (m) { return { color: m[1], rest: s.replace(m[0], ' ') }; }
+        return { color: null, rest: s };
+    }
+
+    function hudParseBoxShadow(v)
+    {
+        if (!v || v === 'none') { return []; }
+        var out = [], parts = hudSplitTop(v, ',');
+        for (var i = 0; i < parts.length; i++)
+        {
+            var s = parts[i].trim();
+            if (!s) { continue; }
+            var inset = /\binset\b/.test(s);
+            s = s.replace(/\binset\b/g, ' ').trim();
+            var c = hudTakeColor(s);
+            s = c.rest;
+            var nums = [], m, re = /(-?(?:\d+\.?\d*|\.\d+))(?:px|%)?/g;
+            while ((m = re.exec(s))) { nums.push(parseFloat(m[1])); }
+            out.push({ color: c.color || 'rgba(0,0,0,.3)', x: nums[0] || 0, y: nums[1] || 0,
+                blur: nums[2] || 0, spread: nums[3] || 0, inset: inset });
+        }
+        return out;
+    }
+
+    function hudParseLinearGradient(v, r)
+    {
+        var m = /^linear-gradient\((.*)\)$/.exec(String(v || '').trim());
+        if (!m) { return null; }
+        var parts = hudSplitTop(m[1], ',');
+        var dir = parts.shift().trim();
+        var horizontal = /to (left|right)$/.test(dir) || /(^|\s)(90deg|270deg)$/.test(dir);
+        var reverse = /to (left|top)$/.test(dir) || /(^|\s)(270deg|0deg)$/.test(dir);
+        var len = horizontal ? r.w : r.h;
+        var a = horizontal ? r.x : r.y;
+        var b = horizontal ? r.x + r.w : r.y + r.h;
+        if (reverse) { var t = a; a = b; b = t; }
+        var stops = [], prev = 0;
+        for (var i = 0; i < parts.length; i++)
+        {
+            var c = hudTakeColor(parts[i]);
+            if (!c.color) { continue; }
+            var pm = /(-?(?:\d+\.?\d*|\.\d+))(px|%)?/.exec(c.rest);
+            var pos = prev;
+            if (pm) { pos = pm[2] === '%' ? parseFloat(pm[1]) * len / 100 : parseFloat(pm[1]); }
+            if (!isFinite(pos)) { pos = prev; }
+            if (pos < prev) { pos = prev; }
+            stops.push({ color: c.color, at: len > 0 ? pos / len : 0 });
+            prev = pos;
+        }
+        if (stops.length < 2) { return null; }
+        return { x0: horizontal ? a : r.x, y0: horizontal ? r.y : a,
+            x1: horizontal ? b : r.x, y1: horizontal ? r.y : b, stops: stops };
+    }
+
+    function hudSnapStyle(cs, keys)
+    {
+        var s = {};
+        for (var i = 0; i < keys.length; i++) { s[keys[i]] = cs[keys[i]] || ''; }
+        return s;
+    }
+
+    function hudOwnText(el)
+    {
+        var text = '';
+        for (var i = 0; i < el.childNodes.length; i++)
+        {
+            var n = el.childNodes[i];
+            if (n.nodeType === 3) { text += n.nodeValue; }
+        }
+        return text.trim();
+    }
+
+    function hudHasPaint(s, text)
+    {
+        if (text) { return true; }
+        if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+            s.backgroundColor !== 'transparent') { return true; }
+        if (s.backgroundImage && s.backgroundImage !== 'none') { return true; }
+        if (s.boxShadow && s.boxShadow !== 'none') { return true; }
+        var sides = ['Top', 'Right', 'Bottom', 'Left'];
+        for (var i = 0; i < sides.length; i++)
+        {
+            if ((parseFloat(s['border' + sides[i] + 'Width']) || 0) > 0) { return true; }
+        }
+        return false;
+    }
+
+    function hudPseudoRect(parent, parentStyle, ps)
+    {
+        var bl = parseFloat(parentStyle.borderLeftWidth) || 0;
+        var br = parseFloat(parentStyle.borderRightWidth) || 0;
+        var bt = parseFloat(parentStyle.borderTopWidth) || 0;
+        var bb = parseFloat(parentStyle.borderBottomWidth) || 0;
+        var innerW = Math.max(0, parent.w - bl - br), innerH = Math.max(0, parent.h - bt - bb);
+        var w = hudCssLen(ps.width, innerW), h = hudCssLen(ps.height, innerH);
+        if (!(w > 0) || !(h > 0)) { return null; }
+        var x = hudCssLen(ps.left, innerW);
+        if (x === null)
+        {
+            var right = hudCssLen(ps.right, innerW);
+            x = right === null ? 0 : innerW - right - w;
+        }
+        var y = hudCssLen(ps.top, innerH);
+        if (y === null)
+        {
+            var bottom = hudCssLen(ps.bottom, innerH);
+            y = bottom === null ? 0 : innerH - bottom - h;
+        }
+        /* 绝对定位的伪元素以 padding box 为基准，补回父元素边框。 */
+        x += bl + (hudCssLen(ps.marginLeft, innerW) || 0);
+        y += bt + (hudCssLen(ps.marginTop, innerH) || 0);
+        return { x: parent.x + x, y: parent.y + y, w: w, h: h };
+    }
+
+    function hudRadius(s, r)
+    {
+        var v = hudCssLen(String(s.borderTopLeftRadius || '0px').split(/[\s,]+/)[0],
+            Math.max(r.w, r.h)) || 0;
+        return Math.max(0, Math.min(v, r.w / 2, r.h / 2));
+    }
+
+    function hudPathRoundRect(g, r, rad)
+    {
+        rad = Math.max(0, Math.min(rad, r.w / 2, r.h / 2));
+        g.beginPath();
+        if (rad <= 0) { g.rect(r.x, r.y, r.w, r.h); return; }
+        g.moveTo(r.x + rad, r.y);
+        g.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + r.h, rad);
+        g.arcTo(r.x + r.w, r.y + r.h, r.x, r.y + r.h, rad);
+        g.arcTo(r.x, r.y + r.h, r.x, r.y, rad);
+        g.arcTo(r.x, r.y, r.x + r.w, r.y, rad);
+        g.closePath();
+    }
+
+    function hudExpand(r, s)
+    {
+        var pad = 0, sh = hudParseBoxShadow(s.boxShadow);
+        for (var i = 0; i < sh.length; i++)
+        {
+            if (sh[i].inset) { continue; }
+            pad = Math.max(pad, Math.abs(sh[i].x) + sh[i].blur / 2 + sh[i].spread,
+                Math.abs(sh[i].y) + sh[i].blur / 2 + sh[i].spread);
+        }
+        /* text-shadow 也属于绘制范围：文字移动/改字时若不算进脏区，
+         * 阴影会留在旧位置，连续缩放就叠成一条糊边。 */
+        var ts = hudParseBoxShadow(s.textShadow);
+        for (var j = 0; j < ts.length; j++)
+        {
+            if (ts[j].inset) { continue; }
+            pad = Math.max(pad, Math.abs(ts[j].x) + ts[j].blur,
+                Math.abs(ts[j].y) + ts[j].blur);
+        }
+        return { x: r.x - pad, y: r.y - pad, w: r.w + 2 * pad, h: r.h + 2 * pad };
+    }
+
+    function hudIntersect(a, b)
+    {
+        if (!a || !b) { return null; }
+        var x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
+        var x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
+        return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
+    }
+
+    function hudHit(a, b)
+    {
+        return !!(a && b && a.x < b.x + b.w && a.x + a.w > b.x &&
+            a.y < b.y + b.h && a.y + a.h > b.y);
+    }
+
+    function hudHits(r, rects)
+    {
+        for (var i = 0; i < rects.length; i++) { if (hudHit(r, rects[i])) { return true; } }
+        return false;
+    }
+
+    function hudMergeRects(list)
+    {
+        var out = [];
+        for (var i = 0; i < list.length; i++)
+        {
+            var a = list[i];
+            if (!a || a.w <= 0 || a.h <= 0) { continue; }
+            var merged = false;
+            for (var j = 0; j < out.length; j++)
+            {
+                if (!hudHit(a, out[j])) { continue; }
+                var b = out[j];
+                var x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y);
+                var x1 = Math.max(a.x + a.w, b.x + b.w), y1 = Math.max(a.y + a.h, b.y + b.h);
+                out[j] = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+                a = out[j];
+                merged = true;
+            }
+            if (!merged) { out.push(a); }
+        }
+        return out;
+    }
+
+    function hudDrawShadow(g, r, shadows, rad)
+    {
+        if (!shadows || !shadows.length) { return; }
+        for (var i = 0; i < shadows.length; i++)
+        {
+            var sh = shadows[i];
+            if (sh.inset || !sh.color) { continue; }
+            g.save();
+            if (sh.blur > 0)
+            {
+                g.shadowColor = sh.color;
+                g.shadowBlur = sh.blur / 2;
+                g.shadowOffsetX = sh.x;
+                g.shadowOffsetY = sh.y;
+                g.fillStyle = '#000';
+                hudPathRoundRect(g, r, rad);
+                g.fill();
+            }
+            else if (sh.spread > 0)
+            {
+                g.fillStyle = sh.color;
+                hudPathRoundRect(g, { x: r.x - sh.spread, y: r.y - sh.spread,
+                    w: r.w + 2 * sh.spread, h: r.h + 2 * sh.spread }, rad + sh.spread);
+                g.fill();
+            }
+            g.restore();
+        }
+    }
+
+    function hudDrawBorders(g, r, s, rad)
+    {
+        var sides = ['Top', 'Right', 'Bottom', 'Left'];
+        var ws = [], cs = [];
+        for (var i = 0; i < sides.length; i++)
+        {
+            var k = sides[i];
+            ws.push(parseFloat(s['border' + k + 'Width']) || 0);
+            cs.push(s['border' + k + 'Color'] || s.color || '#000');
+        }
+        /* 圆角元素用描边而不是四条直角矩形，否则胶囊边框会把背景方角化，
+         * 看起来像在文字外又套了一个矩形框。 */
+        var uniform = rad > 0 && ws[0] > 0;
+        for (var u = 1; u < 4; u++)
+        {
+            if (ws[u] !== ws[0] || cs[u] !== cs[0]) { uniform = false; }
+        }
+        if (uniform)
+        {
+            var w = ws[0];
+            g.save();
+            g.strokeStyle = cs[0];
+            g.lineWidth = w;
+            hudPathRoundRect(g, { x: r.x + w / 2, y: r.y + w / 2,
+                w: Math.max(0, r.w - w), h: Math.max(0, r.h - w) },
+                Math.max(0, rad - w / 2));
+            g.stroke();
+            g.restore();
+            return;
+        }
+        for (var j = 0; j < 4; j++)
+        {
+            if (ws[j] <= 0) { continue; }
+            g.fillStyle = cs[j];
+            if (j === 0) { g.fillRect(r.x, r.y, r.w, ws[j]); }
+            else if (j === 2) { g.fillRect(r.x, r.y + r.h - ws[j], r.w, ws[j]); }
+            else if (j === 3) { g.fillRect(r.x, r.y, ws[j], r.h); }
+            else { g.fillRect(r.x + r.w - ws[j], r.y, ws[j], r.h); }
+        }
+    }
+
+    function hudEllipsis(g, text, x, y, maxW)
+    {
+        if (g.measureText(text).width <= maxW) { g.fillText(text, x, y); return; }
+        var lo = 0, hi = text.length;
+        while (lo < hi)
+        {
+            var mid = (lo + hi + 1) >> 1;
+            if (g.measureText(text.slice(0, mid) + '…').width <= maxW) { lo = mid; }
+            else { hi = mid - 1; }
+        }
+        g.fillText(text.slice(0, lo) + '…', x, y);
+    }
+
+    function hudDrawText(g, r, s, text, tag)
+    {
+        text = String(text || '').trim();
+        if (!text) { return; }
+        if (s.textTransform === 'uppercase') { text = text.toUpperCase(); }
+        else if (s.textTransform === 'lowercase') { text = text.toLowerCase(); }
+        var fs = parseFloat(s.fontSize) || 11;
+        var lh = parseFloat(s.lineHeight) || fs * 1.4;
+        var font = [s.fontStyle, s.fontVariant, s.fontWeight, fs + 'px', s.fontFamily]
+            .filter(function (v) { return v && v !== 'normal'; }).join(' ');
+        g.font = font || (fs + 'px sans-serif');
+        g.textBaseline = 'top';
+        g.fillStyle = s.color || '#000';
+        var pl = parseFloat(s.paddingLeft) || 0, pr = parseFloat(s.paddingRight) || 0;
+        var pt = parseFloat(s.paddingTop) || 0;
+        if (s.textAlign === 'center') { g.textAlign = 'center'; }
+        else if (s.textAlign === 'right' || s.textAlign === 'end') { g.textAlign = 'right'; }
+        else { g.textAlign = 'left'; }
+        var tx = g.textAlign === 'center' ? r.x + r.w / 2
+            : g.textAlign === 'right' ? r.x + r.w - pr : r.x + pl;
+        var flexCenter = (s.display === 'flex' || s.display === 'inline-flex') &&
+            s.alignItems === 'center';
+        var btnCenter = /^(BUTTON|INPUT)$/i.test(tag || '');   // 按钮 CSS 有固定 line-height，不能拿它判居中
+        var ty = (flexCenter || btnCenter) ? r.y + Math.max(0, (r.h - lh) / 2) : r.y + pt;
+        var avail = Math.max(0, r.w - pl - pr);
+        var sh = hudParseBoxShadow(s.textShadow);
+        var saved = false;
+        if (sh.length && sh[0].color)
+        {
+            g.save(); saved = true;
+            g.shadowColor = sh[0].color;
+            g.shadowBlur = sh[0].blur || 0;
+            g.shadowOffsetX = sh[0].x || 0;
+            g.shadowOffsetY = sh[0].y || 0;
+        }
+        if ('letterSpacing' in g && s.letterSpacing && s.letterSpacing !== 'normal')
+        {
+            g.letterSpacing = s.letterSpacing;
+        }
+        /* nowrap 只表示不换行；只有 text-overflow:ellipsis 才允许省略号。
+         * 之前把 nowrap 一概省略，子像素字宽差就把 P9 画成了 …。 */
+        var ellipsis = s.textOverflow === 'ellipsis';
+        var nowrap = s.whiteSpace === 'nowrap' || ellipsis || btnCenter;
+        if (ellipsis) { hudEllipsis(g, text, tx, ty, avail); }
+        else if (nowrap) { g.fillText(text, tx, ty); }
+        else if (avail > 0 && g.measureText(text).width > avail)
+        {
+            var line = '', yy = ty;
+            for (var ci = 0; ci < text.length; ci++)
+            {
+                var test = line + text.charAt(ci);
+                if (g.measureText(test).width > avail && line)
+                {
+                    g.fillText(line, tx, yy);
+                    line = text.charAt(ci); yy += lh;
+                }
+                else { line = test; }
+            }
+            if (line) { g.fillText(line, tx, yy); }
+        }
+        else { g.fillText(text, tx, ty); }
+        if (saved) { g.restore(); }
+    }
+
+    function hudSvgDash(v)
+    {
+        if (!v || v === 'none') { return []; }
+        var out = [], parts = String(v).split(/[\s,]+/);
+        for (var i = 0; i < parts.length; i++)
+        {
+            var n = parseFloat(parts[i]);
+            if (isFinite(n)) { out.push(n); }
+        }
+        return out;
+    }
+
+    /* 内联 SVG 只有几何属性，通用节点绘制器读不到；这里把简单几何转成绘制指令。 */
+    function hudSvgShapes(el, color)
+    {
+        var vb = String(el.getAttribute('viewBox') || '0 0 20 20').trim()
+            .split(/[\s,]+/).map(Number);
+        if (vb.length < 4 || !isFinite(vb[2]) || !isFinite(vb[3])) { vb = [0, 0, 20, 20]; }
+        var shapes = [];
+        for (var i = 0; i < el.children.length; i++)
+        {
+            var c = el.children[i], tag = String(c.tagName || '').toLowerCase();
+            var cs = null;
+            try { cs = global.getComputedStyle(c); } catch (e) { }
+            var attr = function (n, d)
+            {
+                var v = parseFloat(c.getAttribute(n));
+                return isFinite(v) ? v : d;
+            };
+            var fill = (cs && cs.fill) || c.getAttribute('fill') || 'none';
+            var stroke = (cs && cs.stroke) || c.getAttribute('stroke') || 'none';
+            if (fill === 'currentColor') { fill = color; }
+            if (stroke === 'currentColor') { stroke = color; }
+            var sh = { tag: tag, fill: fill, stroke: stroke,
+                sw: parseFloat(cs && cs.strokeWidth) || attr('stroke-width', 1),
+                dash: (cs && cs.strokeDasharray !== 'none' && cs.strokeDasharray) ||
+                      c.getAttribute('stroke-dasharray') || '',
+                cap: (cs && cs.strokeLinecap) || 'butt',
+                join: (cs && cs.strokeLinejoin) || 'miter' };
+            if (tag === 'rect')
+            {
+                sh.x = attr('x', 0); sh.y = attr('y', 0);
+                sh.w = attr('width', 0); sh.h = attr('height', 0);
+            }
+            else if (tag === 'circle')
+            {
+                sh.cx = attr('cx', 0); sh.cy = attr('cy', 0); sh.r = attr('r', 0);
+            }
+            else if (tag === 'line')
+            {
+                sh.x1 = attr('x1', 0); sh.y1 = attr('y1', 0);
+                sh.x2 = attr('x2', 0); sh.y2 = attr('y2', 0);
+            }
+            else if (tag === 'polygon' || tag === 'polyline')
+            {
+                var nums = String(c.getAttribute('points') || '').trim().split(/[\s,]+/);
+                sh.points = [];
+                for (var p = 0; p + 1 < nums.length; p += 2)
+                {
+                    var px = parseFloat(nums[p]), py = parseFloat(nums[p + 1]);
+                    if (isFinite(px) && isFinite(py)) { sh.points.push([px, py]); }
+                }
+            }
+            else if (tag === 'path') { sh.d = c.getAttribute('d') || ''; }
+            else { continue; }
+            shapes.push(sh);
+        }
+        return { vb: { x: vb[0], y: vb[1], w: vb[2], h: vb[3] }, shapes: shapes };
+    }
+
+    function hudDrawSvg(g, op)
+    {
+        var r = op.rect, svg = op.svg;
+        if (!r || !svg || !(svg.vb.w > 0) || !(svg.vb.h > 0)) { return; }
+        g.save();
+        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
+        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        var sx = r.w / svg.vb.w, sy = r.h / svg.vb.h;
+        g.translate(r.x - svg.vb.x * sx, r.y - svg.vb.y * sy);
+        g.scale(sx, sy);
+        for (var i = 0; i < svg.shapes.length; i++)
+        {
+            var sh = svg.shapes[i], path = null, made = false;
+            g.beginPath();
+            if (sh.tag === 'rect') { g.rect(sh.x, sh.y, sh.w, sh.h); made = true; }
+            else if (sh.tag === 'circle')
+            {
+                g.arc(sh.cx, sh.cy, sh.r, 0, Math.PI * 2); made = true;
+            }
+            else if (sh.tag === 'line')
+            {
+                g.moveTo(sh.x1, sh.y1); g.lineTo(sh.x2, sh.y2); made = true;
+            }
+            else if (sh.points && sh.points.length)
+            {
+                for (var p = 0; p < sh.points.length; p++)
+                {
+                    if (p === 0) { g.moveTo(sh.points[p][0], sh.points[p][1]); }
+                    else { g.lineTo(sh.points[p][0], sh.points[p][1]); }
+                }
+                if (sh.tag === 'polygon') { g.closePath(); }
+                made = true;
+            }
+            else if (sh.d && global.Path2D)
+            {
+                path = new global.Path2D(sh.d); made = true;
+            }
+            if (!made) { continue; }
+            if (sh.fill && sh.fill !== 'none')
+            {
+                g.fillStyle = sh.fill;
+                if (path) { g.fill(path); } else { g.fill(); }
+            }
+            if (sh.stroke && sh.stroke !== 'none')
+            {
+                g.strokeStyle = sh.stroke;
+                g.lineWidth = sh.sw;
+                g.lineCap = sh.cap;
+                g.lineJoin = sh.join;
+                g.setLineDash(hudSvgDash(sh.dash));
+                if (path) { g.stroke(path); } else { g.stroke(); }
+            }
+        }
+        g.restore();
+    }
+
+    function hudDrawNode(g, op)
+    {
+        var r = op.rect, s = op.s;
+        if (!r || !s) { return; }
+        g.save();
+        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
+        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        var rad = hudRadius(s, r);
+        hudDrawShadow(g, r, hudParseBoxShadow(s.boxShadow), rad);
+        if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+            s.backgroundColor !== 'transparent')
+        {
+            g.fillStyle = s.backgroundColor;
+            hudPathRoundRect(g, r, rad);
+            g.fill();
+        }
+        var grad = hudParseLinearGradient(s.backgroundImage, r);
+        if (grad)
+        {
+            var lg = g.createLinearGradient(grad.x0, grad.y0, grad.x1, grad.y1);
+            for (var i = 0; i < grad.stops.length; i++)
+            {
+                lg.addColorStop(Math.max(0, Math.min(1, grad.stops[i].at)), grad.stops[i].color);
+            }
+            g.fillStyle = lg;
+            hudPathRoundRect(g, r, rad);
+            g.fill();
+        }
+        hudDrawBorders(g, r, s, rad);
+        hudDrawText(g, r, s, op.text, op.tag);
+        g.restore();
+    }
+
+    function hudDrawCanvas(g, op)
+    {
+        g.save();
+        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
+        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        g.drawImage(op.el, op.rect.x, op.rect.y, op.rect.w, op.rect.h);
+        g.restore();
+    }
+
+    function hudDrawScroll(g, op)
+    {
+        g.save();
+        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
+        if (op.clip) { g.beginPath(); g.rect(op.clip.x, op.clip.y, op.clip.w, op.clip.h); g.clip(); }
+        g.fillStyle = op.track;
+        g.fillRect(op.rect.x, op.rect.y, op.rect.w, op.rect.h);
+        g.fillStyle = op.thumbColor;
+        g.beginPath();
+        if (g.roundRect) { g.roundRect(op.thumbRect.x, op.thumbRect.y, op.thumbRect.w, op.thumbRect.h, 2); }
+        else { g.rect(op.thumbRect.x, op.thumbRect.y, op.thumbRect.w, op.thumbRect.h); }
+        g.fill();
+        g.restore();
+    }
+
+    /* 从缓存快照生成显示列表，按 key 差分后只刷变化区域。 */
+    App.prototype.drawHud = function ()
+    {
+        var hud = document.getElementById('hud');
+        var area = document.getElementById('view-area');
+        if (!hud || !area) { return; }
+        var ar = area.getBoundingClientRect();
+        this._hudAreaRect = { x: ar.left, y: ar.top, w: ar.width, h: ar.height };
+        var dpr = this.dpr || 1;
+        var cw = Math.round(ar.width * dpr), ch = Math.round(ar.height * dpr);
+        /* 缓存失效必须整帧重画：只重置快照时若样式签名没变，
+         * 后面的 diff 会判成无变化直接返回，旧像素（含上次阴影）就留在画布上。 */
+        var cacheDirty = this._hudCacheDirty || !this._hudSnap;
+        var full = hud.width !== cw || hud.height !== ch || cacheDirty;
+        if (full) { hud.width = cw; hud.height = ch; }
+        if (cacheDirty)
+        {
+            this._hudSnap = Object.create(null);
+            this._hudCacheDirty = false;
+            this._hudCanvasEpoch++;   // canvas 内容无 DOM 特征，靠 epoch 强制更新签名
+        }
+        var g = hud.getContext('2d');
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        var roots = [];
+        if (!this.settings.singleView) { roots.push(document.getElementById('split-line')); }
+        ['tag-left', 'tag-right', 'scale-hud-0', 'scale-hud-1',
+         'scale-px-0', 'scale-px-1', 'axis-cube', 'sf-hist',
+         'drop-hint', 'drop-zone-a', 'drop-zone-b'].forEach(function (id)
+        {
+            roots.push(document.getElementById(id));
+        });
+        var marks = area.querySelectorAll('.pick-mark');
+        for (var mi = 0; mi < marks.length; mi++) { roots.push(marks[mi]); }
+        ['pickbar', 'sfbar', 'seg-bar', 'pick-table', 'help', 'progress'].forEach(function (id)
+        {
+            roots.push(document.getElementById(id));
+        });
+        var ops = [];
+        for (var ri = 0; ri < roots.length; ri++)
+        {
+            this.hudCollect(roots[ri], { alpha: 1, clip: null }, ops);
+        }
+
+        var prev = this._hudOps || [], prevMap = Object.create(null), newMap = Object.create(null);
+        for (var pi = 0; pi < prev.length; pi++) { prevMap[prev[pi].key] = prev[pi]; }
+        for (var ni = 0; ni < ops.length; ni++) { newMap[ops[ni].key] = ops[ni]; }
+        var changed = [];
+        for (var ci = 0; ci < ops.length; ci++)
+        {
+            var p = prevMap[ops[ci].key];
+            if (!p || p.sig !== ops[ci].sig)
+            {
+                changed.push(ops[ci]);
+                if (p) { changed.push(p); }   // 旧位置必须一起清，否则移动元素会拖影
+            }
+        }
+        for (var di = 0; di < prev.length; di++)
+        {
+            if (!newMap[prev[di].key]) { changed.push(prev[di]); }
+        }
+        if (!full && changed.length === 0) { return; }
+
+        var rects = [{ x: 0, y: 0, w: ar.width, h: ar.height }];
+        if (!full)
+        {
+            rects = [];
+            for (var wi = 0; wi < changed.length; wi++) { rects.push(changed[wi].box); }
+            rects = hudMergeRects(rects);
+        }
+        for (var q = 0; q < rects.length; q++)
+        {
+            g.clearRect(rects[q].x, rects[q].y, rects[q].w, rects[q].h);
+        }
+        /* 补画必须限制在脏区内，否则容器背景会整块重画，盖掉区外静态子文字。 */
+        if (!full)
+        {
+            g.save();
+            g.beginPath();
+            for (var qi = 0; qi < rects.length; qi++)
+            {
+                g.rect(rects[qi].x, rects[qi].y, rects[qi].w, rects[qi].h);
+            }
+            g.clip();
+        }
+        for (var oi = 0; oi < ops.length; oi++)
+        {
+            var op = ops[oi];
+            if (!full && !hudHits(op.box, rects)) { continue; }
+            if (op.kind === 'canvas') { hudDrawCanvas(g, op); }
+            else if (op.kind === 'scroll') { hudDrawScroll(g, op); }
+            else if (op.kind === 'svg') { hudDrawSvg(g, op); }
+            else { hudDrawNode(g, op); }
+        }
+        if (!full) { g.restore(); }
+        this._hudOps = ops;
+    };
+
+    /* 读取一次 computed style/rect 并缓存，直到 Mutation/ResizeObserver 失效。 */
+    App.prototype.hudSnap = function (el, pseudo)
+    {
+        if (!el) { return null; }
+        var base = el.__hudKey || (el.__hudKey = 'hud' + (++this._hudKeySeq));
+        var key = base + (pseudo || '');
+        var cached = this._hudSnap[key];
+        if (cached) { return cached; }
+        var cs;
+        try { cs = global.getComputedStyle(el, pseudo || null); }
+        catch (e) { return null; }
+        var r = null;
+        if (pseudo)
+        {
+            var parent = this.hudSnap(el, null);
+            if (parent && parent.rect)
+            {
+                r = hudPseudoRect(parent.rect, parent.s, hudSnapStyle(cs, HUD_PSEUDO_KEYS));
+            }
+        }
+        else
+        {
+            var br = el.getBoundingClientRect();
+            var ar = this._hudAreaRect || { x: 0, y: 0 };
+            r = { x: br.left - ar.x, y: br.top - ar.y, w: br.width, h: br.height };
+        }
+        if (!r) { return null; }
+        var s = hudSnapStyle(cs, pseudo ? HUD_PSEUDO_KEYS : HUD_STYLE_KEYS);
+        var text = pseudo
+            ? (cs.content && cs.content !== 'none' ? String(cs.content).replace(/^["']|["']$/g, '') : '')
+            : hudOwnText(el);
+        var scroll = !pseudo ? { top: el.scrollTop || 0, h: el.clientHeight || 0, sh: el.scrollHeight || 0 } : null;
+        var alpha = parseFloat(s.opacity);
+        var renderable = s.display !== 'none' && s.visibility !== 'hidden' && r.w > 0 && r.h > 0;
+        var snap = {
+            key: key, el: el, s: s, rect: r, text: text, scroll: scroll,
+            renderable: renderable,                       // 布局容器无自身绘制也要遍历子节点
+            visible: renderable && hudHasPaint(s, text),  // 自身是否需要落到 HUD
+            sig: JSON.stringify([[r.x, r.y, r.w, r.h], s, text, scroll])
+        };
+        this._hudSnap[key] = snap;
+        return snap;
+    };
+
+    App.prototype.hudPseudoOp = function (el, pseudo, alpha, clip, out)
+    {
+        var snap = this.hudSnap(el, pseudo);
+        if (!snap || !snap.visible) { return; }
+        var opA = parseFloat(snap.s.opacity);
+        var a = alpha * (isFinite(opA) ? opA : 1);
+        var expanded = hudExpand(snap.rect, snap.s);
+        var box = clip ? hudIntersect(expanded, clip) : expanded;
+        if (!box) { return; }
+        out.push({ key: snap.key, kind: 'node', el: el, s: snap.s, rect: snap.rect,
+            text: snap.text, tag: '', alpha: a, clip: clip, box: box,
+            sig: JSON.stringify([snap.sig, a, clip]) });
+    };
+
+    App.prototype.hudCollectScrollbar = function (el, alpha, clip, out)
+    {
+        if (!el) { return; }
+        var snap = this.hudSnap(el, null);
+        if (!snap || !snap.renderable) { return; }
+        /* 只有真正显示滚动条的容器才画；绝对定位的伪元素会把 scrollHeight 撑大，
+         * 不能仅凭 scrollHeight 判定，否则每个标签都会多一个矩形块。 */
+        var oy = snap.s.overflowY;
+        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') { return; }
+        if (el.scrollHeight <= el.clientHeight + 1) { return; }
+        var r = snap.rect, w = 6;
+        var track = { x: r.x + r.w - w, y: r.y + 2, w: w, h: Math.max(0, r.h - 4) };
+        var thumbH = Math.max(20, track.h * el.clientHeight / Math.max(1, el.scrollHeight));
+        var thumbY = track.y + (track.h - thumbH) *
+            ((el.scrollTop || 0) / Math.max(1, el.scrollHeight - el.clientHeight));
+        var trackCs = null, thumbCs = null;
+        try
+        {
+            trackCs = global.getComputedStyle(el, '::-webkit-scrollbar-track');
+            thumbCs = global.getComputedStyle(el, '::-webkit-scrollbar-thumb');
+        }
+        catch (e) { /* 伪元素不支持时退回继承色 */ }
+        var trackColor = trackCs && trackCs.backgroundColor &&
+            trackCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? trackCs.backgroundColor : 'rgba(0,0,0,.08)';
+        var thumbColor = thumbCs && thumbCs.backgroundColor &&
+            thumbCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? thumbCs.backgroundColor : (snap.s.color || '#888');
+        var box = clip ? hudIntersect(track, clip) : track;
+        if (!box) { return; }
+        out.push({ key: snap.key + '::scroll', kind: 'scroll', rect: track,
+            thumbRect: { x: track.x, y: thumbY, w: w, h: thumbH },
+            track: trackColor, thumbColor: thumbColor, alpha: alpha, clip: clip, box: box,
+            sig: JSON.stringify([box, thumbY, thumbH, trackColor, thumbColor, alpha, clip]) });
+    };
+
+    App.prototype.hudCollect = function (el, ctx, out)
+    {
+        if (!el) { return; }
+        var snap = this.hudSnap(el, null);
+        if (!snap || !snap.renderable) { return; }
+        var s = snap.s, r = snap.rect;
+        var clip = ctx.clip;
+        if (s.overflowX !== 'visible' || s.overflowY !== 'visible')
+        {
+            var bl = parseFloat(s.borderLeftWidth) || 0, bt = parseFloat(s.borderTopWidth) || 0;
+            var br = parseFloat(s.borderRightWidth) || 0, bb = parseFloat(s.borderBottomWidth) || 0;
+            var inner = { x: r.x + bl, y: r.y + bt,
+                w: Math.max(0, r.w - bl - br), h: Math.max(0, r.h - bt - bb) };
+            clip = clip ? hudIntersect(clip, inner) : inner;
+        }
+        var opA = parseFloat(s.opacity);
+        var alpha = (ctx.alpha == null ? 1 : ctx.alpha) * (isFinite(opA) ? opA : 1);
+        var box = clip ? hudIntersect(hudExpand(r, s), clip) : hudExpand(r, s);
+        if (!box) { return; }
+        if (String(el.tagName).toLowerCase() === 'svg')
+        {
+            var svg = hudSvgShapes(el, s.color);
+            out.push({ key: snap.key, kind: 'svg', el: el, rect: r, alpha: alpha,
+                clip: clip, box: box, svg: svg,
+                sig: JSON.stringify([snap.sig, alpha, clip, svg]) });
+            return;
+        }
+        if (el.tagName === 'CANVAS')
+        {
+            out.push({ key: snap.key, kind: 'canvas', el: el, rect: r, alpha: alpha,
+                clip: clip, box: box,
+                sig: JSON.stringify([[r.x, r.y, r.w, r.h], alpha, clip, this._hudCanvasEpoch || 0]) });
+            return;
+        }
+        if (snap.visible)
+        {
+            out.push({ key: snap.key, kind: 'node', el: el, s: s, rect: r, text: snap.text,
+                tag: el.tagName, alpha: alpha, clip: clip, box: box,
+                sig: JSON.stringify([snap.sig, alpha, clip]) });
+        }
+        this.hudPseudoOp(el, '::before', alpha, clip, out);
+        for (var i = 0; i < el.children.length; i++)
+        {
+            this.hudCollect(el.children[i], { alpha: alpha, clip: clip }, out);
+        }
+        this.hudCollectScrollbar(el, alpha, clip, out);
+        this.hudPseudoOp(el, '::after', alpha, clip, out);
+    };
+
+    /* 局部失效：只丢变化元素及其子树的快照，不清整帧缓存。 */
+    App.prototype.hudInvalidateSubtree = function (el)
+    {
+        if (!el || el.nodeType !== 1) { return; }
+        var base = el.__hudKey;
+        if (base && this._hudSnap)
+        {
+            delete this._hudSnap[base];
+            delete this._hudSnap[base + '::before'];
+            delete this._hudSnap[base + '::after'];
+        }
+        for (var i = 0; i < el.children.length; i++)
+        {
+            this.hudInvalidateSubtree(el.children[i]);
+        }
+    };
+
+    /* 把观察器记录转成快照失效；根类变化走整帧失效，其余只丢对应子树。 */
+    App.prototype.hudApplyMutations = function (muts, noSchedule)
+    {
+        var hud = document.getElementById('hud');
+        var gl = document.getElementById('gl');
+        var full = false;
+        for (var i = 0; i < muts.length; i++)
+        {
+            var m = muts[i];
+            var t = m.target;
+            if (m.type === 'characterData' && t.parentNode) { t = t.parentNode; }
+            if (!t || t === hud || t === gl || t.id === 'seg-overlay') { continue; }
+            if (t === document.documentElement || t === document.body)
+            {
+                full = true;   // 主题类/拖拽状态影响大量样式
+                continue;
+            }
+            if (m.type === 'childList')
+            {
+                for (var a = 0; a < m.addedNodes.length; a++)
+                {
+                    this.hudInvalidateSubtree(m.addedNodes[a]);
+                }
+                for (var r = 0; r < m.removedNodes.length; r++)
+                {
+                    this.hudInvalidateSubtree(m.removedNodes[r]);
+                }
+            }
+            if (t.nodeType === 1) { this.hudInvalidateSubtree(t); }
+        }
+        if (full) { this._hudCacheDirty = true; }
+        if (!noSchedule) { this.scheduleHud(); }
+    };
+
+    App.prototype.invalidateHud = function ()
+    {
+        if (!this._hudReady) { return; }
+        this._hudCacheDirty = true;   // 主题/视口尺寸等全局变化才走整帧失效
+        this.scheduleHud();
+    };
+
+    /* 标签 DOM 已在同帧更新完：立即绘制 HUD，取消待执行的 rAF，避免落后一帧。 */
+    App.prototype.renderHudNow = function ()
+    {
+        if (!this._hudReady) { return; }
+        if (this._hudRaf)
+        {
+            if (global.cancelAnimationFrame) { global.cancelAnimationFrame(this._hudRaf); }
+            this._hudRaf = 0;
+        }
+        /* 先消费这一帧已发生的 DOM 变化，再读快照，避免拿到旧比例尺/旧标签 */
+        if (this._hudMO && this._hudMO.takeRecords)
+        {
+            var pending = this._hudMO.takeRecords();
+            if (pending.length) { this.hudApplyMutations(pending, true); }
+        }
+        this.drawHud();
+    };
+
+    /* 只合并非跟帧事件的绘制节奏。 */
+    App.prototype.scheduleHud = function ()
+    {
+        if (!this._hudReady || this._hudRaf) { return; }
+        var self = this;
+        this._hudRaf = global.requestAnimationFrame(function ()
+        {
+            self._hudRaf = 0;
+            self.drawHud();
+        });
+    };
+
+    /* DOM 变化自动失效样式/布局快照；滚动不改变 DOM，需显式失效。 */
+    App.prototype.initHud = function ()
+    {
+        var area = document.getElementById('view-area');
+        var hud = document.getElementById('hud');
+        if (!area || !hud) { return; }
+        area.classList.add('hud-mode');
+        var self = this;
+        this._hudSnap = Object.create(null);
+        this._hudOps = [];
+        this._hudCacheDirty = true;
+        this._hudCanvasEpoch = 0;
+        this._hudKeySeq = 0;
+
+        var pickbar = document.getElementById('pickbar');
+        if (pickbar)
+        {
+            pickbar.addEventListener('scroll', function () { self.invalidateHud(); });
+        }
+        var pickTable = document.querySelector('.pick-table-body');
+        if (pickTable)
+        {
+            pickTable.addEventListener('scroll', function () { self.invalidateHud(); });
+        }
+
+        if (global.MutationObserver)
+        {
+            this._hudMO = new global.MutationObserver(function (muts)
+            {
+                self.hudApplyMutations(muts, false);
+            });
+            this._hudMO.observe(area, { subtree: true, attributes: true, childList: true,
+                characterData: true, attributeFilter: ['style', 'class', 'id'] });
+            this._hudMO.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+            this._hudMO.observe(document.body, { attributes: true, attributeFilter: ['class'] });
+        }
+        if (global.ResizeObserver)
+        {
+            this._hudRO = new global.ResizeObserver(function () { self.invalidateHud(); });
+            this._hudRO.observe(area);
+        }
+        this.drawHud();
+    };
+
     /* ---------------- 截图 ---------------- */
-    /* 把当前画面合成为一张可导出的位图。
-     *
-     * 双窗模式下两个视图之间有一条分隔线，但它是 #split-line 这个 DOM 元素，
-     * 浮在 WebGL 画布之上 —— 直接 canvas.toBlob() 是截不到它的。
-     * 这里先复制一份画布内容，再按视图矩形把空隙填成主题色，得到与屏幕一致的图。 */
+    /* 生成 WebGL 画布的位图快照（含双窗分隔线的主题色填充）。
+     * 静默截图以此为底图，再叠加 HUD canvas。
+     * 双窗分隔线是 DOM 元素，直接截 canvas 截不到，故在这里手工补上；
+     * hud-mode 下 HUD 也会画分隔线（同位置同色，叠加无视觉差异）。 */
     App.prototype.grabImage = function ()
     {
         var src = this.canvas;
@@ -3486,36 +4456,39 @@
         return out;
     };
 
+    /* 静默像素级截图：视口 HUD 已 canvas 化，截图 = 合成 WebGL + HUD。
+     * 无需用户授权（getDisplayMedia），输出即屏幕上看到的像素。 */
     App.prototype.screenshot = function ()
     {
-        this.renderFrame();
-
+        var self = this;
         var stamp = new Date();
         var pad = function (n) { return (n < 10 ? '0' : '') + n; };
-        var name = 'view_' + stamp.getFullYear() + pad(stamp.getMonth() + 1) + pad(stamp.getDate()) +
+        var name = '3DViewer_' + stamp.getFullYear() + pad(stamp.getMonth() + 1) + pad(stamp.getDate()) +
             '_' + pad(stamp.getHours()) + pad(stamp.getMinutes()) + pad(stamp.getSeconds()) + '.png';
 
-        this.grabImage().toBlob(function (blob)
-        {
-            if (!blob)
-            {
-                global.MV.ui.setInfo('截图失败：无法生成 PNG');
-                return;
-            }
+        /* 与屏幕同帧：先刷新 WebGL 与 HUD */
+        this.renderFrame();
+        if (this.onAfterRender) { this.onAfterRender(); }
+        if (this._hudReady) { this.renderHudNow(); }
 
-            // 1) 下载到浏览器默认下载目录（页面无法指定绝对路径）
+        var src = this.grabImage();
+        var hud = document.getElementById('hud');
+        var out = document.createElement('canvas');
+        out.width = src.width;
+        out.height = src.height;
+        var g = out.getContext('2d');
+        g.drawImage(src, 0, 0);
+        if (hud && hud.width > 0 && hud.height > 0) { g.drawImage(hud, 0, 0, out.width, out.height); }
+
+        out.toBlob(function (blob)
+        {
+            if (!blob) { global.MV.ui.setInfo('截图失败：无法生成 PNG', false, 'fail'); return; }
             var url = URL.createObjectURL(blob);
             var a = document.createElement('a');
-            a.href = url;
-            a.download = name;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
+            a.href = url; a.download = name;
+            document.body.appendChild(a); a.click(); document.body.removeChild(a);
             setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-
             var msg = '已导出 ' + name + '（浏览器下载目录）';
-
-            // 2) 同步写入系统剪贴板（需 https 或 http://localhost）
             var clip = global.navigator && global.navigator.clipboard;
             if (global.ClipboardItem && clip && clip.write)
             {
@@ -3527,10 +4500,7 @@
                     global.MV.ui.setInfo(msg + ' · 剪贴板不可用（file:// 需用 serve.bat 打开）');
                 });
             }
-            else
-            {
-                global.MV.ui.setInfo(msg + ' · 当前环境不支持剪贴板');
-            }
+            else { global.MV.ui.setInfo(msg + ' · 当前环境不支持剪贴板'); }
         }, 'image/png');
     };
 
@@ -3859,6 +4829,9 @@
 
         /* 比例尺跟着视口走：相机移动、分栏拖动、窗口缩放都会经过这里 */
         this.updateScaleHud();
+        /* HUD 不在这里每帧重绘：drawHud 含大量 getComputedStyle/getBoundingClientRect
+         * （强制同步布局），每帧调用会让拾取/拖动明显卡顿。改由 onAfterRender
+         * （uiFrameMarks，仅 dirty 帧）与非 dirty 变化点显式触发。 */
     };
 
     /* 取 1 / 2 / 5 × 10^n 里最接近 v 的那个，用作"整"刻度值 */
@@ -3939,6 +4912,7 @@
         }
 
         var dpr = this.dpr || 1;
+        var hudChanged = false;
 
         for (var i = 0; i < 2; i++)
         {
@@ -3956,9 +4930,11 @@
                     h.box.classList.add('hidden');
                     if (h.px) { h.px.classList.add('hidden'); }
                     h.last = 'hidden';
+                    hudChanged = true;
                 }
                 continue;
             }
+            if (h.last === 'hidden') { hudChanged = true; }
             h.box.classList.remove('hidden');
             var wCss = r.w / dpr;
             var hCss = r.h / dpr;
@@ -3972,12 +4948,14 @@
                 {
                     h.pxUntil = Date.now() + 3000;
                     h.px.classList.remove('is-off');
+                    hudChanged = true;
                 }
                 /* 到期隐藏；尺寸不再变化时 3 秒后走到这里 */
                 else if (h.pxUntil && Date.now() > h.pxUntil)
                 {
                     h.px.classList.add('is-off');
                     h.pxUntil = 0;
+                    hudChanged = true;
                 }
             }
 
@@ -3999,7 +4977,8 @@
              * 比例尺贴**右下**，像素尺寸贴**左下**。 */
             var barLeft = Math.round((r.x + r.w) / dpr - 14);
             var barTop = Math.round((r.y + r.h) / dpr - 14);
-            var pxLeft = Math.round(r.x / dpr + 14);
+            /* 左视口的像素尺寸要让开左下角 96px 视角立方体 */
+            var pxLeft = Math.round(r.x / dpr + (i === 0 ? 116 : 14));
             var pxTop = Math.round((r.y + r.h) / dpr - 14);
 
             /* 位置也纳入去重：每帧写 left/top 会触发样式重算，静止时不该有开销 */
@@ -4019,8 +4998,13 @@
                     h.px.style.left = pxLeft + 'px';
                     h.px.style.top = pxTop + 'px';
                 }
+                hudChanged = true;
             }
         }
+
+        /* 比例尺变了就同帧消费 DOM 变更：等下一帧 rAF 会让 HUD 落后相机一格，
+         * 连续缩放时看起来就是新旧刻度叠在一起。 */
+        if (hudChanged && this._hudReady) { this.renderHudNow(); }
     };
 
     App.prototype.renderFrameInner = function ()
@@ -4128,7 +5112,9 @@
             return 0;
         }
         var r = this.canvas.getBoundingClientRect();
-        return (clientX - r.left) < r.width * 0.5 ? 0 : 1;
+        var ratio = this.settings.splitRatio;
+        if (!(ratio > 0 && ratio < 1)) { ratio = 0.5; }
+        return (clientX - r.left) < r.width * ratio ? 0 : 1;
     };
 
     /* 主题：同步 CSS（body class）与 WebGL 画布底色 */
@@ -4165,11 +5151,17 @@
             global.MV.ui.applyTheme(light);
         }
 
-        // 范围条 / 标量条都是 canvas，颜色写死在绘制里，切主题必须重画一遍
-        if (global.MV.ui && global.MV.ui.renderProps)
+        /* 范围条/标量条等 canvas 控件要随主题重画，但同步 renderProps 在快速连点
+         * 时会反复重建 DOM。延后到 rAF，与 HUD 重绘合并为一帧一次。 */
+        var selfTheme = this;
+        global.requestAnimationFrame(function ()
         {
-            global.MV.ui.renderProps();
-        }
+            if (global.MV.ui && global.MV.ui.renderProps)
+            {
+                global.MV.ui.renderProps();
+            }
+            if (selfTheme.scheduleHud) { selfTheme.scheduleHud(); }
+        });
         try
         {
             global.localStorage.setItem('viewer3d.theme', light ? 'light' : 'dark');
@@ -4177,6 +5169,9 @@
         catch (e) { /* file:// 下可能禁用 */ }
 
         this.markDirty();
+        /* HUD 颜色来自 computed style，主题切换后要重画；
+         * 用 rAF 节流，快速连点只重绘一次（同步 drawHud 会让按钮明显卡顿）。 */
+        if (this.scheduleHud) { this.scheduleHud(); }
     };
 
     /* 相机锁：框选过程中禁止旋转/平移/缩放，避免选区随视角漂移 */

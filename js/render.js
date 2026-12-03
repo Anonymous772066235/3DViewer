@@ -34,13 +34,16 @@
         '#version 300 es',
         'precision highp float;',
         'in vec3 aPos;',
+        'in vec3 aCol;',                    // 顶点色（PLY 带 red/green/blue 时）
         'uniform mat4 uMVP;',
         'uniform mat4 uModel;',
         'uniform mat4 uView;',
         'out vec3 vViewPos;',
+        'out vec3 vCol;',
         'void main()',
         '{',
         '    vViewPos = (uView * uModel * vec4(aPos, 1.0)).xyz;',
+        '    vCol = aCol;',
         '    gl_Position = uMVP * uModel * vec4(aPos, 1.0);',
         '}'
     ].join('\n');
@@ -49,6 +52,8 @@
         '#version 300 es',
         'precision highp float;',
         'in vec3 vViewPos;',
+        'in vec3 vCol;',
+        'uniform int uUseVC;',              // 1 = 用顶点色作为面片基色
         'uniform vec4 uColor;',
         'uniform vec4 uBackColor;',     // 背面颜色（uTwoSided=1 时生效）
         'uniform vec3 uLightView;',
@@ -67,6 +72,7 @@
         '        sm = uBackShade;',
         '    }',
         '    vec3 base;',
+        '    vec3 vc = (uUseVC == 1) ? vCol : col.rgb;',
         '    if (sm == 2)',
         '    {',
         '        // 按法向：法向编码为 RGB（n 由屏幕空间导数求得，总朝相机）',
@@ -76,11 +82,11 @@
         '    {',
         '        // 光照：按面法向与光照方向做单向漫反射，背光面为黑',
         '        float diff = max(dot(n, uLightView), 0.0);',
-        '        base = col.rgb * (0.08 + 0.92 * diff);',
+        '        base = vc * (0.08 + 0.92 * diff);',
         '    }',
         '    else',
         '    {',
-        '        base = col.rgb;',
+        '        base = vc;',
         '    }',
         '    fragColor = vec4(base, col.a);',
         '}'
@@ -709,7 +715,10 @@
         this.lineP = lineP;
         this.normalP = normalP;
 
-        this.meshA = { pos: gl.getAttribLocation(meshP, 'aPos') };
+        this.meshA = {
+            pos: gl.getAttribLocation(meshP, 'aPos'),
+            col: gl.getAttribLocation(meshP, 'aCol')
+        };
         this.pointA = {
             pos: gl.getAttribLocation(pointP, 'aPos'),
             aux: gl.getAttribLocation(pointP, 'aAux'),
@@ -721,7 +730,7 @@
 
 
         this.meshU = uniforms(gl, meshP, ['uMVP', 'uView', 'uModel', 'uColor', 'uBackColor',
-            'uLightView', 'uShade', 'uBackShade', 'uTwoSided']);
+            'uLightView', 'uShade', 'uBackShade', 'uTwoSided', 'uUseVC']);
         this.pointU = uniforms(gl, pointP, ['uMVP', 'uView', 'uModel', 'uPointSize', 'uDepthBias', 'uColorMode',
             'uColor', 'uZMin', 'uZMax', 'uSFMin', 'uSFMax', 'uSCMin', 'uSCMax', 'uOutMode',
                             'uRamp', 'uAlpha', 'uRound']);
@@ -817,6 +826,25 @@
             gl.enableVertexAttribArray(this.meshA.pos);
             gl.vertexAttribPointer(this.meshA.pos, 3, gl.FLOAT, false, 0, 0);
 
+            /* 顶点色：PLY 带 red/green/blue 时 d.colors 按顶点表顺序存储，
+             * 与 ix.verts 配套。缺失或长度不符时给默认白色（uUseVC=0 时也不会用到）。 */
+            var colBuf = null;
+            var useVC = false;
+            if (d.colors && d.colors.length >= ix.vcount * 3 && this.meshA.col >= 0)
+            {
+                colBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+                gl.bufferData(gl.ARRAY_BUFFER, d.colors, gl.STATIC_DRAW);
+                gl.enableVertexAttribArray(this.meshA.col);
+                gl.vertexAttribPointer(this.meshA.col, 3, gl.FLOAT, false, 0, 0);
+                useVC = true;
+            }
+            else if (this.meshA.col >= 0)
+            {
+                gl.disableVertexAttribArray(this.meshA.col);
+                gl.vertexAttrib3f(this.meshA.col, 1, 1, 1);
+            }
+
             var ib = gl.createBuffer();
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sc.idx, gl.STATIC_DRAW);
@@ -857,6 +885,8 @@
                 refs: 1,
                 vao: vao,
                 posBuffer: pb,
+                colorBuffer: colBuf,
+                useVertexColor: useVC,
                 indexBuffer: ib,
                 lodLevels: lodLevels,
                 srcIndex: ix.idx,          // CPU 侧保留，供线框生成边索引
@@ -1416,6 +1446,7 @@
         gl.uniform1i(this.meshU.uTwoSided, backCol ? 1 : 0);
         gl.uniform3fv(this.meshU.uLightView, this.lightView || [0, 0, 1]);
         gl.uniform1i(this.meshU.uShade, shade);
+        gl.uniform1i(this.meshU.uUseVC, g.useVertexColor ? 1 : 0);
 
         // 分块 + 视锥剔除（?cull=0 可关闭以便对比）
         var cullCfg = !(global.MV.config && global.MV.config.cull === false);
@@ -1626,18 +1657,18 @@
 
         g.topoPendingAsync = true;
         g.topoWaiters = [onReady];
-        renderHooks.progress(true, '生成线框/法向', 0);
+        renderHooks.progress(true, '生成线框/法向', 0, 'topo');
         global.MV.topology.computeTopoAsync(
             verts, triIdx, g.triCount,
             function (frac)
             {
                 renderHooks.progress(true,
-                    '生成线框/法向 · ' + Math.round(frac * 100) + '%', frac);
+                    '生成线框/法向 · ' + Math.round(frac * 100) + '%', frac, 'topo');
             },
             function (topo)
             {
                 g.topoPendingAsync = false;
-                renderHooks.progress(false, '');
+                renderHooks.progress(false, '', undefined, 'topo');
                 if (layer.gpu !== g) { return; }   // 图层已释放
                 g.topo = topo;
                 var waiters = g.topoWaiters || [];
@@ -1787,19 +1818,19 @@
         }
 
         g.boundaryPending = true;
-        renderHooks.progress(true, '统计边界边', 0);
+        renderHooks.progress(true, '统计边界边', 0, 'boundary');
         var self = this;
         global.MV.topology.computeBoundaryAsync(
             verts, triIdx, g.triCount,
             function (frac)
             {
                 renderHooks.progress(true,
-                    '统计边界边 · ' + Math.round(frac * 100) + '%', frac);
+                    '统计边界边 · ' + Math.round(frac * 100) + '%', frac, 'boundary');
             },
             function (bTopo, errMsg)
             {
                 g.boundaryPending = false;
-                renderHooks.progress(false, '');
+                renderHooks.progress(false, '', undefined, 'boundary');
                 /* 计算期间图层可能被释放/替换：此时 g 已失效，只丢弃结果。 */
                 if (layer.gpu !== g) { return; }
                 if (!bTopo)
@@ -2864,6 +2895,13 @@ function installGizmoMethods()
                 g.beginPath();
                 g.arc(cx, cy, 3.4, 0, Math.PI * 2);
                 g.fill();
+                /* 轴正对相机时只画一个圆点，补上对应命中区让点击可切视角 */
+                var dotN = ax.d.slice();
+                if (ez > 0)
+                {
+                    dotN = [-dotN[0], -dotN[1], -dotN[2]];
+                }
+                this.cubeHit.push({ isDot: true, cx: cx, cy: cy, r: 6, n: dotN });
                 tx = cx + 8;
                 ty = cy - 8;
             }
@@ -2901,6 +2939,7 @@ function installGizmoMethods()
             g.fillText(ax.label, tx, ty);
             g.restore();
         }
+        if (global.MV.app && global.MV.app.invalidateHud) { global.MV.app.invalidateHud(); }
     };
 
     App.prototype.hitAxisCube = function (ev)

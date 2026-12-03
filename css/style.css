@@ -639,10 +639,43 @@ button.mini {
 
 #gl {
     display: block;
+    position: absolute;   /* 与截图 onclone 里替换的 <img> 同定位，避免布局盒变化 */
+    left: 0;
+    top: 0;
     width: 100%;
     height: 100%;
     cursor: grab;
 }
+
+/* HUD canvas：实时绘制所有视口覆盖层，DOM 元素视觉隐藏但保留交互 */
+#hud {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;    /* 不遮挡相机/面板交互 */
+    /* HUD 只负责手绘覆盖层：必须低于所有可见弹窗（菜单 40 / 面板 20 / modal 60）
+     * 和裁剪预览 SVG(5)，否则画布里画的分割线会压在载入菜单等弹窗上方。 */
+    z-index: 4;
+}
+/* hud-mode 下隐藏视口内 DOM 的视觉，但保留命中与真实 opacity 供 HUD 读取；
+ * 不能用 opacity:0——通用绘制器读到的会是 0，整个 HUD 会画不出来。 */
+#view-area.hud-mode > :not(#gl):not(#hud):not(#seg-overlay) {
+    filter: opacity(0) !important;
+}
+/* HUD 是同步手绘副本；隐藏的 DOM 动画只会让快照读到过渡中间色。 */
+#view-area.hud-mode button,
+#view-area.hud-mode input,
+#view-area.hud-mode .pick-mark,
+#view-area.hud-mode #pickbar,
+#view-area.hud-mode #sfbar,
+#view-area.hud-mode #progress,
+#view-area.hud-mode #help {
+    transition: none !important;
+}
+/* 裁剪预览 SVG 必须可见（HUD 不绘制交互中的框选形状），保留 DOM 视觉 */
+#seg-overlay { opacity: 1 !important; }
 
 #gl.dragging {
     cursor: grabbing;
@@ -703,7 +736,13 @@ body.split-dragging {
     padding: 3px 10px;
     border-radius: 4px;
     font-size: 11px;
+    line-height: 16px;
     letter-spacing: .5px;
+    /* HUD 按 computed style 绘制：flex 居中 + 固定行高才能同时保证横纵居中 */
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
     background: rgba(20, 24, 33, .72);
     border: 1px solid var(--line);
     color: var(--text);
@@ -793,6 +832,12 @@ body.split-dragging {
     border: 1px solid var(--line);
     border-radius: 6px;
     box-shadow: var(--shadow);
+    z-index: 20;   /* 面板层，高于拾取标记 */
+}
+
+/* 与拾取窗同处右上角：两者同时打开时把帮助移到拾取窗左侧 */
+#view-area:has(#pickbar:not(.hidden)) #help {
+    right: 348px;
 }
 
 #help.hidden { display: none; }
@@ -1036,8 +1081,8 @@ button.active:hover {
     background: rgba(17, 21, 27, 0.88);
     border: 1px solid var(--line);
     border-radius: 5px;
-    z-index: 5;
-    pointer-events: none;
+    z-index: 20;   /* 面板层，高于拾取标记 */
+    pointer-events: auto;   /* 原 none 导致 sf-close 按钮点不到 */
 }
 
 #sfbar.hidden {
@@ -1227,14 +1272,16 @@ button.danger:hover {
     position: absolute;
     right: 16px;
     top: 14px;
-    width: 272px;
+    /* 紧凑格式"坐标 x,y,z  法向 x,y,z"（2 位小数），刚好放下并留一点余量 */
+    width: 320px;
+    max-width: calc(100vw - 32px);
     max-height: 62%;
     overflow-y: auto;
     padding: 8px 10px 8px 10px;
     background: rgba(17, 21, 27, 0.92);
     border: 1px solid var(--line);
     border-radius: 5px;
-    z-index: 6;
+    z-index: 20;   /* 面板层：必须高于拾取标记(z6)，标签不应盖住面板 */
     font-size: 11px;
     color: var(--text);
 }
@@ -1249,6 +1296,8 @@ button.danger:hover {
     gap: 6px;
     margin-bottom: 6px;
     color: var(--text);
+    cursor: move;             /* 标题栏可拖动整个拾取窗 */
+    touch-action: none;
 }
 
 .pick-head span {
@@ -1274,7 +1323,9 @@ button.danger:hover {
 
 .pick-info {
     color: var(--text);
-    white-space: pre-line;
+    white-space: nowrap;          /* 坐标+法向一行，不折行 */
+    overflow: hidden;
+    text-overflow: ellipsis;
     font-variant-numeric: tabular-nums;
 }
 
@@ -1321,9 +1372,11 @@ button.danger:hover {
 }
 
 .menu button {
-    display: block;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     width: 100%;
-    text-align: left;
+    text-align: center;
     padding: 5px 10px;
     font-size: 12px;
     background: transparent;
@@ -1331,6 +1384,27 @@ button.danger:hover {
     border-radius: 3px;
     color: var(--text);
     cursor: pointer;
+}
+
+/* 主文字在整项里真正居中；快捷键固定在右缘，不参与文字宽度计算 */
+.menu button.has-kbd {
+    position: relative;
+}
+
+.menu button.has-kbd .menu-text {
+    width: 100%;
+    text-align: center;
+}
+
+.menu .kbd {
+    position: absolute;
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    font-size: 11px;
+    color: var(--dim);
+    white-space: nowrap;
+    pointer-events: none;
 }
 
 .menu button:hover {
@@ -1359,11 +1433,6 @@ button.danger:hover {
     color: var(--dim);
 }
 
-.menu .kbd {
-    float: right;
-    font-size: 11px;
-    color: var(--dim);
-}
 
 /* ---------- 场景树子项（结果图层） ---------- */
 .tree-item.child {
@@ -1961,7 +2030,7 @@ button.danger:hover {
     position: absolute;
     right: 12px;
     top: 12px;
-    z-index: 8;
+    z-index: 20;   /* 面板层，高于拾取标记 */
     display: flex;
     align-items: center;
     gap: 2px;
@@ -2376,6 +2445,11 @@ button.danger,
     line-height: 16px;
 }
 
+/* HUD 按 computed style 画按钮文字，居中必须显式声明，不能靠 UA 默认值 */
+#view-area button {
+    text-align: center;
+}
+
 /* Tab 是「选中态导航」，比普通按钮多半级字重 */
 .panel-tabs .tab {
     font-weight: 500;
@@ -2712,23 +2786,6 @@ html.theme-light #p-sfhist.sf-ruler {
     margin: 0;
     cursor: pointer;
 }
-/* ===== 变换面板：靠左停靠，不遮挡右侧 3D 视图 =====
- * 单窗模式下视口占满 view-area，居中的对话框正好盖住模型，
- * 遮罩还会把预览压暗。这里改成靠左、透明遮罩、点击穿透到视图。 */
-#xform.modal {
-    background: transparent;
-    justify-content: flex-start;
-    align-items: flex-start;
-    /* 遮罩不拦截鼠标：对话框以外的地方仍可旋转 / 缩放 / 拾取 */
-    pointer-events: none;
-    padding: 16px;
-    box-sizing: border-box;
-}
-#xform .modal-box {
-    pointer-events: auto;
-    max-height: calc(100vh - 32px);
-    overflow-y: auto;
-}
 /* ===== 数据对齐（侧栏常驻） ===== */
 #xform.panel {
     padding: 8px 10px 12px;
@@ -2848,7 +2905,7 @@ html.theme-light #p-sfhist.sf-ruler {
     --mark-halo: rgba(53, 208, 208, .22);
 
     position: absolute;
-    transform: translate(-50%, calc(-50% - 14px));
+    transform: translate(-50%, -50%);   /* 上抬 14px 由 JS 写入 top 完成，避免 html2canvas 不解析 calc() */
     display: flex;
     align-items: center;
     height: 17px;
@@ -2872,8 +2929,8 @@ html.theme-light #p-sfhist.sf-ruler {
 .pick-mark::after {
     content: '';
     position: absolute;
-    left: 50%;
-    top: calc(100% + 3px);
+    left: var(--dot-x, 50%);
+    top: var(--dot-y, 20px);   /* 默认仍落在标签下方 3px；避让后由 JS 钉回锚点 */
     width: 5px;
     height: 5px;
     margin-left: -2.5px;
@@ -3596,14 +3653,14 @@ button.primary:disabled {
     min-width: 0;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: center;
     gap: 1px;
     padding: 4px 8px;
     border: 0;
     background: transparent;
     color: var(--text);
     font-size: 12px;
-    text-align: left;
+    text-align: center;
     cursor: pointer;
 }
 
@@ -3652,7 +3709,7 @@ button.primary:disabled {
     background: transparent;
     color: var(--dim);
     font-size: 11px;
-    text-align: left;
+    text-align: center;
     cursor: pointer;
 }
 
@@ -3718,9 +3775,8 @@ button.primary:disabled {
     gap: 4px;
     font: 11px/1.15 ui-monospace, "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
-    opacity: 0.9;
+    color: var(--text);   /* 原 --text-dim 从未定义，回退继承导致对比失控 */
+    opacity: 1;           /* 关键信息要清晰，0.9 在浅色下太淡 */
     white-space: nowrap;
 }
 
@@ -3747,9 +3803,8 @@ button.primary:disabled {
     transform: translateY(-100%);
     font: 10px/1.15 ui-monospace, "Cascadia Mono", Consolas, monospace;
     font-variant-numeric: tabular-nums;
-    color: var(--text-dim);
-    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
-    opacity: 0.7;
+    color: var(--text);   /* 原 --text-dim 未定义 */
+    opacity: 0.9;
     letter-spacing: 0.2px;
     white-space: nowrap;
     transition: opacity 0.18s ease;

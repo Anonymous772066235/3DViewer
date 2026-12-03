@@ -728,7 +728,17 @@
         var colors = null;
 
         var hasN = vNames.nx && vNames.ny && vNames.nz;
-        var hasC = vNames.red && vNames.green && vNames.blue;
+        /* 颜色字段：规范 red/green/blue；兼容 r/g/b 与 MeshLab 的 diffuse_*。
+         * 按属性类型归一化（uchar/char → /255），不再用 >1.0 猜（uchar 值=1 会漏除）。 */
+        function colorProp(a, b, c)
+        {
+            return (vNames[a] && vNames[b] && vNames[c])
+                ? [vNames[a], vNames[b], vNames[c]] : null;
+        }
+        var cProps = colorProp('red', 'green', 'blue') ||
+                     colorProp('r', 'g', 'b') ||
+                     colorProp('diffuse_red', 'diffuse_green', 'diffuse_blue');
+        var hasC = !!cProps;
         if (hasN) { normals = new Float32Array(totalV * 3); }
         if (hasC) { colors = new Float32Array(totalV * 3); }
 
@@ -761,16 +771,18 @@
             }
             if (hasC)
             {
-                var r = plyReadValue(dv, base + vNames.red.off, vNames.red.type);
-                var g = plyReadValue(dv, base + vNames.green.off, vNames.green.type);
-                var b = plyReadValue(dv, base + vNames.blue.off, vNames.blue.type);
-                if (r > 1.0 || g > 1.0 || b > 1.0)
+                var r = plyReadValue(dv, base + cProps[0].off, cProps[0].type);
+                var g = plyReadValue(dv, base + cProps[1].off, cProps[1].type);
+                var b = plyReadValue(dv, base + cProps[2].off, cProps[2].type);
+                /* 按类型归一化：uchar/char 是 0~255，float/double 通常是 0~1。
+                 * 旧逻辑用 >1.0 猜，uchar 值=1 会漏除、值=0 之外的低值也错。 */
+                function normColor(v, t)
                 {
-                    r /= 255; g /= 255; b /= 255;
+                    return (t === 'uchar' || t === 'char') ? v / 255 : v;
                 }
-                colors[vi * 3] = r;
-                colors[vi * 3 + 1] = g;
-                colors[vi * 3 + 2] = b;
+                colors[vi * 3] = normColor(r, cProps[0].type);
+                colors[vi * 3 + 1] = normColor(g, cProps[1].type);
+                colors[vi * 3 + 2] = normColor(b, cProps[2].type);
             }
         }
 
@@ -883,14 +895,19 @@
         var vnames = vElem.props.map(function (p) { return p.name; });
         var ix = vnames.indexOf('x'), iy = vnames.indexOf('y'), iz = vnames.indexOf('z');
 
-        /* 顶点色：规范里叫 red/green/blue；有些导出器写成 r/g/b，一并认。
-         * 点云 PLY 绝大多数带颜色，不解析就等于把颜色丢了。 */
-        var ir = vnames.indexOf('red'), ig = vnames.indexOf('green'), ib = vnames.indexOf('blue');
-        if (ir < 0 || ig < 0 || ib < 0)
+        /* 顶点色：规范 red/green/blue；兼容 r/g/b 与 MeshLab 的 diffuse_*。 */
+        function findColor(a, b, c)
         {
-            ir = vnames.indexOf('r'); ig = vnames.indexOf('g'); ib = vnames.indexOf('b');
+            var ia = vnames.indexOf(a), ib2 = vnames.indexOf(b), ic = vnames.indexOf(c);
+            return (ia >= 0 && ib2 >= 0 && ic >= 0) ? [ia, ib2, ic] : null;
         }
-        var hasC = (ir >= 0 && ig >= 0 && ib >= 0);
+        var cIdx = findColor('red', 'green', 'blue') ||
+                   findColor('r', 'g', 'b') ||
+                   findColor('diffuse_red', 'diffuse_green', 'diffuse_blue');
+        var hasC = !!cIdx;
+        /* uchar/char 类型的颜色分量需要 /255 */
+        var cScale = cIdx ? ((vElem.props[cIdx[0]].type === 'uchar' ||
+                              vElem.props[cIdx[0]].type === 'char') ? 1 / 255 : 1) : 1;
         var colors = hasC ? new Float32Array(vElem.count * 3) : null;
 
         var seen = 0;
@@ -924,16 +941,11 @@
                         if (y > bbox.max[1]) { bbox.max[1] = y; }
                         if (z > bbox.max[2]) { bbox.max[2] = z; }
 
-                        if (hasC && n > ir && n > ig && n > ib)
+                        if (hasC && n > cIdx[0] && n > cIdx[1] && n > cIdx[2])
                         {
-                            var cr = numBuf[ir], cg = numBuf[ig], cb = numBuf[ib];
-                            if (cr > 1.0 || cg > 1.0 || cb > 1.0)
-                            {
-                                cr /= 255; cg /= 255; cb /= 255;
-                            }
-                            colors[seen * 3] = cr;
-                            colors[seen * 3 + 1] = cg;
-                            colors[seen * 3 + 2] = cb;
+                            colors[seen * 3] = numBuf[cIdx[0]] * cScale;
+                            colors[seen * 3 + 1] = numBuf[cIdx[1]] * cScale;
+                            colors[seen * 3 + 2] = numBuf[cIdx[2]] * cScale;
                         }
                     }
                     seen++;

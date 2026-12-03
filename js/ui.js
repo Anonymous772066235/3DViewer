@@ -1849,30 +1849,64 @@
     }
 
     /* ---------------- 进度 / 状态 ---------------- */
-    /* 进度条起始时间：载入几十 MB 的点云时要几十秒，用户最想知道"还要多久" */
+    /* 多任务共享一条进度条：按 key 登记后汇总，避免并发任务互相覆盖。 */
     var pgStartAt = 0;
+    var pgTasks = Object.create(null);
 
-    function setProgress(visible, text, frac)
+    function progressRender()
     {
         var box = $('progress');
         if (!box) { return; }
-
-        box.classList.toggle('hidden', !visible);
-
-        if (visible && !pgStartAt) { pgStartAt = nowMs(); }
-        if (!visible) { pgStartAt = 0; }
-
-        if (text !== undefined && text !== null)
+        var keys = Object.keys(pgTasks);
+        if (!keys.length)
         {
-            var t = text;
-            var el2 = visible && pgStartAt ? (nowMs() - pgStartAt) : 0;
-            if (el2 >= 1000) { t += '   ' + fmtDur(el2); }   /* 不足 1s 不显示，免得闪"0 ms" */
-            $('pg-text').textContent = t;
+            box.classList.add('hidden');
+            pgStartAt = 0;
+            return;
         }
-        if (frac !== undefined && frac !== null)
+        if (!pgStartAt) { pgStartAt = nowMs(); }
+        box.classList.remove('hidden');
+        var min = 1, parts = [];
+        for (var i = 0; i < keys.length; i++)
         {
-            $('pg-fill').style.width = Math.max(0, Math.min(1, frac)) * 100 + '%';
+            var t = pgTasks[keys[i]];
+            min = Math.min(min, t.frac);
+            parts.push(t.text || keys[i]);
         }
+        if (parts.length > 2) { parts = parts.slice(0, 2).concat('+' + (parts.length - 2) + ' 项'); }
+        var text = parts.join('  ｜  ');
+        var elapsed = nowMs() - pgStartAt;
+        if (elapsed >= 1000) { text += '   ' + fmtDur(elapsed); }
+        $('pg-text').textContent = text;
+        $('pg-fill').style.width = Math.max(0, Math.min(1, min)) * 100 + '%';
+        if (app && app.scheduleHud) { app.scheduleHud(); }
+    }
+
+    /* 省略 key 时落到 default，保持旧调用兼容；同 key 更新，不同 key 汇总。 */
+    function setProgress(visible, text, frac, key)
+    {
+        /* 兼容 setProgress(false, '', key) 这种三参写法，避免 key 误落到 frac 位 */
+        if (!visible && key === undefined && typeof frac === 'string')
+        {
+            key = frac;
+            frac = null;
+        }
+        var k = key || 'default';
+        if (!visible)
+        {
+            delete pgTasks[k];
+        }
+        else
+        {
+            var t = pgTasks[k] || (pgTasks[k] = { text: '', frac: 0 });
+            if (text !== undefined && text !== null) { t.text = String(text); }
+            if (frac !== undefined && frac !== null)
+            {
+                var f = Number(frac);
+                t.frac = isFinite(f) ? Math.max(0, Math.min(1, f)) : t.frac;
+            }
+        }
+        progressRender();
     }
 
     /* ---------------- 底部日志面板 ---------------- */
@@ -1882,6 +1916,7 @@
     var ST_STORE_KEY = 'viewer3d.statusHeight';
     var logBuf = [];
     var stHeight = ST_MIN_H;
+    var stLogRendered = false;   // 日志 DOM 是否已构建（拖动状态栏时不重复重建）
 
 
     /* 按关键字分级：错误 → 红，取消/警告 → 黄 */
@@ -2001,6 +2036,7 @@
             frag.appendChild(makeLogRow(logBuf[i]));
         }
         box.appendChild(frag);
+        stLogRendered = true;
         scrollLogToEnd();
     }
 
@@ -2026,7 +2062,9 @@
         if (wrap) { wrap.classList.toggle('hidden', !open); }
         bar.classList.toggle('expanded', open);
 
-        if (open) { renderLogFull(); }
+        /* 拖动期间只改高度，不重建 500 行日志（否则每次 pointermove 都 innerHTML='' 卡顿）；
+         * 仅在拖动结束（persist）或首次展开时重建。 */
+        if (open && (persist || !stLogRendered)) { renderLogFull(); }
 
         if (persist)
         {
@@ -2848,72 +2886,6 @@
         global.setTimeout(fn, gap === undefined ? ITER_MIN_GAP : gap);
     }
 
-    function bindDialogDrag()
-    {
-        var dlg = $('xform');
-        if (!dlg) { return; }
-
-        var box = dlg.querySelector('.modal-box');
-        var title = box ? box.querySelector('.modal-title') : null;
-        if (!box || !title) { return; }
-
-        title.style.cursor = 'move';
-
-        var dragging = false;
-        var offX = 0;
-        var offY = 0;
-
-        title.addEventListener('pointerdown', function (ev)
-        {
-            // 别拦住标题栏右侧的「关闭」按钮
-            if (ev.target && ev.target.tagName === 'BUTTON') { return; }
-
-            var r = box.getBoundingClientRect();
-            offX = ev.clientX - r.left;
-            offY = ev.clientY - r.top;
-
-            box.style.position = 'fixed';
-            box.style.margin = '0';
-            box.style.left = r.left + 'px';
-            box.style.top = r.top + 'px';
-
-            dragging = true;
-            try { title.setPointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
-            ev.preventDefault();
-        });
-
-        title.addEventListener('pointermove', function (ev)
-        {
-            if (!dragging) { return; }
-
-            var x = ev.clientX - offX;
-            var y = ev.clientY - offY;
-
-            // 始终留一小截在视口内，避免拖丢
-            x = Math.max(0, Math.min(global.innerWidth - 100, x));
-            y = Math.max(0, Math.min(global.innerHeight - 40, y));
-
-            box.style.left = x + 'px';
-            box.style.top = y + 'px';
-        });
-
-        function endDrag() { dragging = false; }
-        title.addEventListener('pointerup', endDrag);
-        title.addEventListener('pointercancel', endDrag);
-    }
-
-    /* 每次打开回到默认位置（靠左停靠） */
-    function resetDialogPos()
-    {
-        var dlg = $('xform');
-        var box = dlg ? dlg.querySelector('.modal-box') : null;
-        if (!box) { return; }
-        box.style.position = '';
-        box.style.left = '';
-        box.style.top = '';
-        box.style.margin = '';
-    }
-
     function openXformDialog()
     {
         buildXformGrid();
@@ -3365,6 +3337,127 @@
 
     var markLayers = {};            // id -> { box, els }
 
+    var markMeasure = null;
+    function markTextWidth(text)
+    {
+        if (!markMeasure)
+        {
+            markMeasure = document.createElement('canvas').getContext('2d');
+        }
+        markMeasure.font = '700 11px ui-monospace, Menlo, Consolas, monospace';
+        return markMeasure.measureText(text).width + 16;   // padding 14 + border 2
+    }
+
+    function markOverlap(a, b)
+    {
+        var w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+        var h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+        return w > 0 && h > 0 ? w * h : 0;
+    }
+
+    function markObstacles()
+    {
+        var host = $('view-area');
+        if (!host) { return []; }
+        var hr = host.getBoundingClientRect(), out = [];
+        ['pickbar', 'pick-table', 'progress', 'help', 'sfbar', 'seg-bar'].forEach(function (id)
+        {
+            var el = $(id);
+            if (!el || !el.offsetWidth || !el.offsetHeight) { return; }
+            var r = el.getBoundingClientRect();
+            out.push({ x: r.left - hr.left - 3, y: r.top - hr.top - 3,
+                w: r.width + 6, h: r.height + 6 });
+        });
+        return out;
+    }
+
+    function markViewBounds(vi)
+    {
+        var v = app && app.views && app.views[vi];
+        if (!v || !v.rect) { return null; }
+        var dpr = (app && app.dpr) || 1;
+        return { x: v.rect.x / dpr, y: v.rect.y / dpr,
+            w: v.rect.w / dpr, h: v.rect.h / dpr };
+    }
+
+    /* 屏幕空间避让：锚点上方优先，冲突时按固定候选位旋转；上一帧偏移优先，
+     * 避免拖动时在多个候选位之间来回跳。 */
+    function layoutMarks(items, els)
+    {
+        var obstacles = markObstacles();
+        var placed = [], order = [], i;
+        for (i = 0; i < items.length; i++) { order.push(i); }
+        order.sort(function (a, b)
+        {
+            var pa = /active/.test(items[a].cls) ? 0 : 1;
+            var pb = /active/.test(items[b].cls) ? 0 : 1;
+            return pa - pb || (items[a].depth || 0) - (items[b].depth || 0) || a - b;
+        });
+
+        for (var oi = 0; oi < order.length; oi++)
+        {
+            var k = order[oi], it = items[k], h = 17;
+            var w = markTextWidth(it.tag + String(it.num));
+            var offs = [[0, -14], [0, 14], [w / 2 + 12, -8], [-w / 2 - 12, -8],
+                [w / 2 + 12, 10], [-w / 2 - 12, 10], [0, -34], [0, 34],
+                [w + 16, -26], [-w - 16, -26], [w + 16, 26], [-w - 16, 26]];
+            var markKey = it.tag + ':' + it.num + ':' + it.vi;
+            /* 偏移按标签身份记忆，不能按索引；点增删后索引对应的已是另一个点。 */
+            var prev = els[k] && els[k].__markKey === markKey ? els[k].__markOff : null;
+            if (prev)
+            {
+                for (var pi = offs.length - 1; pi >= 0; pi--)
+                {
+                    if (Math.abs(offs[pi][0] - prev.x) < 1 && Math.abs(offs[pi][1] - prev.y) < 1)
+                    {
+                        offs.splice(pi, 1); offs.unshift([prev.x, prev.y]); break;
+                    }
+                }
+            }
+
+            var vb = markViewBounds(it.vi), best = null, bestPen = Infinity, chosen = null;
+            for (var ci = 0; ci < offs.length; ci++)
+            {
+                var cx = it.x + offs[ci][0], cy = it.y + offs[ci][1];
+                var rect = { x: cx - w / 2, y: cy - h / 2, w: w, h: h };
+                if (vb && (rect.x < vb.x + 2 || rect.y < vb.y + 2 ||
+                    rect.x + rect.w > vb.x + vb.w - 2 || rect.y + rect.h > vb.y + vb.h - 2))
+                {
+                    continue;
+                }
+                var pen = 0, ri, oi2;
+                for (ri = 0; ri < placed.length; ri++) { pen += markOverlap(rect, placed[ri]); }
+                for (oi2 = 0; oi2 < obstacles.length; oi2++) { pen += markOverlap(rect, obstacles[oi2]) * 2; }
+                if (pen === 0)
+                {
+                    chosen = { rect: rect, off: { x: offs[ci][0], y: offs[ci][1] } };
+                    break;
+                }
+                if (pen < bestPen) { bestPen = pen; best = chosen = { rect: rect, off: { x: offs[ci][0], y: offs[ci][1] } }; }
+            }
+            if (!chosen) { chosen = best; }
+            if (!chosen)
+            {
+                var rx = it.x - w / 2, ry = it.y - 14 - h / 2;
+                if (vb)
+                {
+                    rx = Math.max(vb.x + 2, Math.min(rx, vb.x + vb.w - w - 2));
+                    ry = Math.max(vb.y + 2, Math.min(ry, vb.y + vb.h - h - 2));
+                }
+                chosen = { rect: { x: rx, y: ry, w: w, h: h },
+                    off: { x: rx + w / 2 - it.x, y: ry + h / 2 - it.y } };
+            }
+
+            it.lx = chosen.rect.x + w / 2;
+            it.ly = chosen.rect.y + h / 2;
+            it.off = chosen.off;
+            /* .pick-mark 有 1px 边框；伪元素 left/top 相对 padding box。 */
+            it.dotX = w / 2 - chosen.off.x - 1;
+            it.dotY = h / 2 - chosen.off.y - 3.5;
+            placed.push(chosen.rect);
+        }
+    }
+
     function ensureMarkLayer(id)
     {
         var rec = markLayers[id];
@@ -3407,7 +3500,7 @@
 
                 var s0 = app.worldToScreen(raw[r].p, vi);
                 if (!s0) { continue; }
-                items.push({ x: s0.x, y: s0.y,
+                items.push({ x: s0.x, y: s0.y, vi: vi, depth: s0.depth,
                              tag: raw[r].tag, num: raw[r].num, cls: raw[r].cls });
             }
         }
@@ -3420,6 +3513,7 @@
             rec.box.appendChild(el);
             els.push(el);
         }
+        layoutMarks(items, els);
 
         for (var k = 0; k < els.length; k++)
         {
@@ -3434,8 +3528,13 @@
             var it = items[k];
 
             el2.style.display = '';          /* 交给样式表的 flex，别写死 block */
-            el2.style.left = it.x.toFixed(1) + 'px';
-            el2.style.top = it.y.toFixed(1) + 'px';
+            el2.style.left = it.lx.toFixed(1) + 'px';
+            el2.style.top = it.ly.toFixed(1) + 'px';
+            /* 标签避让后圆点不能跟着走：用 CSS 变量把圆点钉回原锚点。 */
+            el2.style.setProperty('--dot-x', it.dotX.toFixed(1) + 'px');
+            el2.style.setProperty('--dot-y', it.dotY.toFixed(1) + 'px');
+            el2.__markKey = it.tag + ':' + it.num + ':' + it.vi;
+            el2.__markOff = it.off;
             el2.className = 'pick-mark ' + it.cls;
 
             /* 前缀与编号分开放（样式里同字号、只差透明度），内容全是内部常量 */
@@ -3525,6 +3624,9 @@
     {
         regDrawMarks();
         drawToolMarks();
+        /* 标签必须和这一帧的相机同帧：DOM 刚写完立即画 HUD，
+         * 只重算局部失效的快照，不再排到下一帧造成拖拽滞后。 */
+        if (app && app.renderHudNow) { app.renderHudNow(); }
     }
 
     /* ---------------- 列表与实时误差 ---------------- */
@@ -3724,6 +3826,8 @@
 
             box.style.left = x + 'px';
             box.style.top = y + 'px';
+            /* 表格拖动不经 dirty：现在只局部失效，直接同帧绘制才跟手 */
+            if (app && app.renderHudNow) { app.renderHudNow(); }
         });
 
         function endDrag()
@@ -3785,6 +3889,7 @@
         /* 摘要里的"点此展开/收起"要跟着变 */
         regRenderSummary(regEvaluate());
         if (regTableVisible) { regTableRender(regEvaluate()); }
+        if (app && app.scheduleHud) { app.scheduleHud(); }
     }
 
     /* 所有选点的 pid 并集（含尚未配对的一侧） */
@@ -5348,8 +5453,6 @@
         var pv = $('xform-preview-on');
         if (pv) { pv.addEventListener('change', applyPreview); }
 
-        bindDialogDrag();
-
         /* 面板现在常驻侧栏：用户可能直接点标签而不走「工具 → 变换」，
          * 那条路径不会调用 regFillSelects / icpFillSelects，
          * 结果下拉框是空的、选不到图层。这里给标签补一次。 */
@@ -6213,6 +6316,8 @@
 
     function validateLabels()
     {
+        /* 列映射弹窗未打开时 colState 为 null，隐藏按钮被程序触发也不能崩 */
+        if (!colState) { return '没有可解析的列信息'; }
         var labels = colState.labels;
         var count = function (k)
         {
@@ -6270,6 +6375,7 @@
     {
         showSfbar = !!on;
         updateColorBar();
+        if (app && app.scheduleHud) { app.scheduleHud(); }
     }
 
     var showSfbar = true;      // 标量条是否显示（视图设置里可关）
@@ -6307,6 +6413,8 @@
         $('sf-min').textContent = fmtNum(mn);
         $('sf-max').textContent = fmtNum(mx);
         drawHist($('sf-hist'), sf, mn, mx, l.sfRamp | 0);
+        /* 直方图内容变了，DOM 无变化，需显式失效 HUD 缓存 */
+        if (app && app.invalidateHud) { app.invalidateHud(); }
         bar.classList.remove('hidden');
     }
 
@@ -6395,12 +6503,14 @@
             row.appendChild(title);
 
             var lines = [];
-            lines.push('坐标  ' + fmtNum(h.pos[0]) + ', ' + fmtNum(h.pos[1]) + ', ' + fmtNum(h.pos[2]));
+            /* 坐标 + 法向同一行，紧凑格式（2 位小数）：面板宽度刚好容下。 */
+            var f2 = function (v) { return (Math.abs(v) < 100 ? v.toFixed(2) : fmtNum(v)); };
+            var line = '坐标 ' + f2(h.pos[0]) + ',' + f2(h.pos[1]) + ',' + f2(h.pos[2]);
             if (h.normal)
             {
-                lines.push('法向  ' + fmtNum(h.normal[0]) + ', ' +
-                    fmtNum(h.normal[1]) + ', ' + fmtNum(h.normal[2]));
+                line += '  法向 ' + f2(h.normal[0]) + ',' + f2(h.normal[1]) + ',' + f2(h.normal[2]);
             }
+            lines.push(line);
             if (h.tag !== null && h.tag !== undefined)
             {
                 lines.push('标签  ' + fmtNum(h.tag));
@@ -6839,7 +6949,7 @@
             }
             var t0 = nowMs();
             var computing = true;
-            setProgress(true, '计算点云法向', 0);
+            setProgress(true, '计算点云法向', 0, 'normals');
             app.computePointNormalsAsync(d.positions, d.count,
                 { k: k, radius: r, viewDir: viewDir },
                 function (frac)
@@ -6847,12 +6957,12 @@
                     if (computing)
                     {
                         setProgress(true,
-                            '计算点云法向 · ' + Math.round(frac * 100) + '%', frac);
+                            '计算点云法向 · ' + Math.round(frac * 100) + '%', frac, 'normals');
                     }
                 }).then(function (nrm)
                 {
                     computing = false;
-                    setProgress(false, '');
+                    setProgress(false, '', undefined, 'normals');
                     if (!nrm)
                     {
                         setInfo('点云法向计算失败', false, 'fail');
@@ -6873,10 +6983,10 @@
                     renderProps();
                     renderTree();
                     if (cb) { cb(); }
-                }).catch(function (err)
+                })                .catch(function (err)
                 {
                     computing = false;
-                    setProgress(false, '');
+                    setProgress(false, '', undefined, 'normals');
                     setInfo('点云法向计算失败：' + ((err && err.message) || err), false, 'fail');
                 });
         });
@@ -7350,6 +7460,57 @@
         {
             app.setPickInfo(false);
         });
+
+        /* 拾取窗拖动：标题栏 .pick-head 为柄，默认右上角，可拖到任意位置。
+         * 与 pick-table 同源实现，但不跳过 SPAN（标题文字也是柄）。 */
+        var bar = $('pickbar');
+        var head = bar ? bar.querySelector('.pick-head') : null;
+        var drag = null;
+        if (head && bar)
+        {
+            head.addEventListener('pointerdown', function (e)
+            {
+                if (e.target.tagName === 'BUTTON') { return; }
+                var hr = $('view-area').getBoundingClientRect();
+                var br = bar.getBoundingClientRect();
+                /* 从 right 定位切成 left 定位，拖动才不会跳 */
+                bar.style.left = (br.left - hr.left) + 'px';
+                bar.style.top = (br.top - hr.top) + 'px';
+                bar.style.right = 'auto';
+                drag = { dx: e.clientX - br.left, dy: e.clientY - br.top,
+                         ox: hr.left, oy: hr.top,
+                         w: hr.width, h: hr.height, bw: br.width, bh: br.height };
+                /* 合成/失效指针没有活动 pointerId，捕获会抛异常并中断后续初始化 */
+                if (head.setPointerCapture)
+                {
+                    try { head.setPointerCapture(e.pointerId); } catch (e2) { }
+                }
+                head.classList.add('dragging');
+                e.preventDefault();
+            });
+            head.addEventListener('pointermove', function (e)
+            {
+                if (!drag) { return; }
+                /* left/top 相对视口，指针是视口绝对坐标：必须减掉视口原点，
+                 * 否则第一次 move 就跳一个侧栏宽度，且永远不跟手。 */
+                var x = Math.max(0, Math.min(drag.w - drag.bw,
+                    e.clientX - drag.dx - drag.ox));
+                var y = Math.max(0, Math.min(drag.h - drag.bh,
+                    e.clientY - drag.dy - drag.oy));
+                bar.style.left = x + 'px';
+                bar.style.top = y + 'px';
+                /* 局部失效后同帧绘制，拾取窗拖动不再慢一帧 */
+                if (app && app.renderHudNow) { app.renderHudNow(); }
+            });
+            function endDrag()
+            {
+                if (!drag) { return; }
+                drag = null;
+                head.classList.remove('dragging');
+            }
+            head.addEventListener('pointerup', endDrag);
+            head.addEventListener('pointercancel', endDrag);
+        }
     }
 
     /* ============ 文件句柄（File System Access） ============
@@ -8149,6 +8310,14 @@
         {
             btn.textContent = light ? '深色' : '浅色';
         }
+
+        /* HUD 是手绘的，CSS 切主题不会自动重画；显式整帧失效并立即刷新。 */
+        var a = global.MV && global.MV.app;
+        if (a && a.invalidateHud)
+        {
+            a.invalidateHud();
+            if (a.renderHudNow) { a.renderHudNow(); }
+        }
     }
 
     /* 裁剪编辑栏：显隐 / 选中态 / 禁用态 / 选区块数（由 algo 的 hooks.segState 驱动） */
@@ -8227,9 +8396,9 @@
     /* 裁剪按钮的激活/可用状态（algo 通过 hooks.syncSegButtons 回调过来） */
     function syncSegButtons(mode, hasPreview)
     {
-        var r = document.getElementById('btn-seg-rect');
-        var p = document.getElementById('btn-seg-poly');
-        var ap = document.getElementById('btn-seg-apply');
+        var r = document.getElementById('seg-btn-rect');
+        var p = document.getElementById('seg-btn-poly');
+        var ap = document.getElementById('seg-btn-apply');
         if (r) { r.classList.toggle('active', mode === 'rect'); }
         if (p) { p.classList.toggle('active', mode === 'poly'); }
         if (ap) { ap.disabled = !hasPreview; }
@@ -8520,7 +8689,9 @@
             }
             var r = area.getBoundingClientRect();
             var x = clientX - r.left;
-            if (x < r.width * 0.5)
+            var ratio = self.settings.splitRatio;
+            if (!(ratio > 0 && ratio < 1)) { ratio = 0.5; }
+            if (x < r.width * ratio)
             {
                 return 'A';
             }
@@ -8530,13 +8701,16 @@
         function setZone(slot)
         {
             var single = !!self.settings.singleView;
+            var ratio = self.settings.splitRatio;
+            if (!(ratio > 0 && ratio < 1)) { ratio = 0.5; }
             if (zoneA)
             {
-                zoneA.style.width = single ? '100%' : '';
+                zoneA.style.width = single ? '100%' : (ratio * 100) + '%';
                 zoneA.classList.toggle('active', single ? (slot === 'S') : slot === 'A');
             }
             if (zoneB)
             {
+                zoneB.style.width = single ? '0%' : ((1 - ratio) * 100) + '%';
                 zoneB.classList.toggle('active', !single && slot === 'B');
             }
         }

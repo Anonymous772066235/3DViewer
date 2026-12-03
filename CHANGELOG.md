@@ -2,7 +2,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `1.0.5.2` |
+| 当前版本 | `1.0.5.3` |
 | 记录范围 | 2026-10-21（项目起点）→ 2026-12-01 |
 | 版本号规则 | 在 `git` 最新提交版本的基础上**末位 +1，逢十进一**；`index.html` 的 `?v=` 同步更新以强制刷新缓存 |
 | 数据来源 | 文件创建/修改时间戳（实测）+ `index.html` 版本号 + 会话改动记录 |
@@ -27,7 +27,8 @@
   线框与法向共享同一次计算（waiters 队列），进度条「生成线框/法向 · N%」；
   `ensureWire`/`ensureNormals` 改为回调里建 VAO + `invalidate()`，加 `wirePending`/`normalPending` 防重入、
   图层释放守卫。至此线框/法向/边界三者均分帧异步 + 进度条，渲染不阻塞。
-- 已知小瑕疵：同时勾选三者时，线框/法向进度与边界进度各自独立，进度条可能短暂互相覆盖。
+- 并发覆盖已修：`setProgress` 按 `download/load/normals/topo/boundary` 等 key 登记多任务，
+  同时运行时汇总显示（进度取各任务最小值），任一任务完成只移除自己，不再互相覆盖。
 - `index.html` 全部 `?v=` 同步 `1.0.5.4`。
 
 ---
@@ -74,6 +75,51 @@
 - 效果：线框/法向从「千万级 Map + 数百 MB」降为「O(tri) 顺序数组写入」，file:// 下近实时；
   边界仅按需付费。索引 buffer 约 40 MB→81 MB（共享边不合并），以内存换零卡顿。
 - `index.html` 全部 `?v=` 同步 `1.0.5.1`。
+
+---
+
+## 1.0.5.3：PLY 顶点色完整支持（2026-12-02）
+
+- **解析**（`js/worker_io.js`）：PLY binary/ascii 颜色字段除 `red/green/blue` 外，
+  新增兼容 `r/g/b` 与 MeshLab 的 `diffuse_red/green/blue`；
+  归一化改为**按属性类型**判断（uchar/char → /255），修正旧逻辑"值=1 不归一化"的边界错误；ascii 同步。
+- **默认显示**（`js/app.js`）：点云默认着色模式从"有标量场→5，否则 0"改为
+  "有标量场→5，否则有顶点色→4（顶点），再否则 0"——带 RGB 的 PLY 导入即显示颜色，无需手动切换。
+- **网格顶点色**（`js/render.js`）：MESH shader 增加 `aCol/vCol` 与 `uUseVC`，
+  uploadLayer 为带 colors 的 mesh 建 colorBuffer 并绑定；面片着色（光照/纯色）使用顶点色作基色，
+  无顶点色时退回固定色。释放路径复用已有 `colBuffer` 清理。
+- **热修复导入报错 `fromRecent is not defined`**（`js/app.js`）：上一版收紧自动适应视图判据时
+  删除了 `fromRecent` 变量，但 loadOne 末尾的耗时汇总日志仍在引用，导致每次导入解析成功后抛错。
+  改为在 loadOne 开头保存 `logIsHistory`（仅用于日志区分"载入（历史）"，不参与 fit 判据）。
+- **视口 UI 全部 Canvas 化 + 静默像素级截图**（`js/app.js`/`index.html`/`css`）：
+  新增 `#hud` canvas 覆盖在 WebGL 上，所有视口覆盖层（角标、分隔线、比例尺、拾取标记、
+  视角立方体、标量条、拾取面板/表格、帮助、进度）用 Canvas 2D 绘制到 HUD（仅 dirty 帧与非 dirty 变化点触发）；
+  对应 DOM 元素设 `opacity:0` 仅保留点击/拖动/滚动交互（split-line/pickbar/pick-table/seg-bar 等）。
+  截图 = 合成 WebGL + HUD 两个 canvas，**严格像素级、零授权、零第三方库**。
+  修正视口层级：拾取标记 z6、面板 z20、选点表格 z40，面板始终在最上；
+  HUD z50 高于全部视口 DOM；截图范围固定为三维视口，foreignObject 回退已删除。
+  **消除拾取延迟**：drawHud 从 renderFrame 每帧调用改为仅 dirty 帧（uiFrameMarks）与非 dirty
+  变化点（表格拖动）触发——避免每帧大量 getComputedStyle/getBoundingClientRect 强制同步布局。
+  **HUD 深浅主题高对比**：拾取标记补 halo 光晕+描边+投影（原 CSS 的 `::after` 光晕/box-shadow 在 HUD 丢失）；
+  分隔线用 `createLinearGradient` 严格复刻三明治渐变（旧版误用侧栏竖线色 `--divider-strong`）；
+  比例尺尺子特判绘制（`.hud-bar` 无背景且 `border-top:0`，通用 drawDom 双重跳过）；
+  修 `--text-dim` 未定义（改 `--text`）、提高比例尺不透明度；drawDom 文本复刻 `text-shadow`。
+  **拾取窗修复**：HUD 中按钮文字改为居中单行绘制（原走自动换行分支被按钮高度裁掉、字全没）；
+  坐标与法向合并为一行（紧凑 2 位小数），面板宽度收至 320px（刚好容下+一点余量），信息行 nowrap+ellipsis；
+  HUD 手绘滚动条（scroll 事件触发重绘）；拾取窗标题栏可拖到任意位置（默认右上角）；
+  主题切换时重绘 HUD，修复按钮配色滞后。高频触发（主题连点/拖动 pointermove/scroll）
+  统一走 `scheduleHud()`（rAF 节流，一帧最多一次）——避免同步全量 drawHud 导致的按钮延迟与拖动不跟手。
+  **全弹窗排查**：进度条/帮助/标量条/选点表格/裁剪栏显隐与滚动、视口 resize 全部补 scheduleHud；
+  裁剪预览 SVG 豁免 hud-mode 隐藏（否则框选不可见）；修 `#sf-close` 的 pointer-events 使其可点；
+  状态栏拖动期间不再重建 500 行日志；主题切换的 renderProps 延后到 rAF 避免连点同步重建。
+  **绘制遗留收口**：HUD 改为 computed-style 单一事实源 + 快照缓存 + 显示列表差分；
+  DOM 变化由 Mutation/ResizeObserver 失效，滚动与两个 2D canvas 显式失效；
+  不再按元素硬编码渐变/阴影/圆角/滚动条，CSS 改动自动反映到 HUD。
+  **标签跟帧修复**：MutationObserver 只失效变化元素子树，不再因标签移动清空整帧快照；
+  `onAfterRender` 写完标签位置后走 `renderHudNow()` 同帧绘制并取消待执行 rAF，消除拖影与延迟。
+  **拾取窗修复**：快照区分 `renderable`（布局可见）与 `visible`（自身有绘制内容），
+  `#pick-list` 等纯布局容器不再导致整棵子树被跳过；拾取窗/选点表拖动改同帧绘制。
+- `index.html` 全部 `?v=` 与 CHANGELOG 表头统一 `1.0.5.3`。
 
 ---
 

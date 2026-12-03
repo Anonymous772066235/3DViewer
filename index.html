@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.2" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.2" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.2" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.2" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.2" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.2" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.3" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.3" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.3" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.3" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.3" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.3" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -74,7 +74,7 @@
 
             <span class="sep"></span>
             <!-- 产出：截图 / 导出 -->
-            <button id="btn-shot" title="导出当前画面为 PNG（快捷键 S）">截图</button>
+            <button id="btn-shot" title="导出当前三维视口（含所有覆盖层）为 PNG（快捷键 S）">截图</button>
             <div id="export-menu-wrap" class="menu-wrap">
                 <button id="btn-export" class="menu-btn" title="导出当前图层（快捷键 Shift+S）">导出</button>
                 <div id="export-menu" class="menu hidden">
@@ -100,9 +100,9 @@
             <div id="tool-menu-wrap" class="menu-wrap">
                 <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 法向 / 裁剪 / 合并选中图层 / 视角">工具</button>
                 <div id="tools-menu" class="menu hidden">
-                    <button id="btn-pick" title="在数据上取点并测量距离 / 角度（快捷键 P）">拾取<span class="kbd">P</span></button>
+                    <button id="btn-pick" class="has-kbd" title="在数据上取点并测量距离 / 角度（快捷键 P）"><span class="menu-text">拾取</span><span class="kbd">P</span></button>
                     <button id="btn-xform" title="手动编辑 4×4 矩阵并应用，可用逆矩阵回退">变换</button>
-                    <button id="btn-normals" title="计算选中点云的法向（快捷键 N）">法向<span class="kbd">N</span></button>
+                    <button id="btn-normals" class="has-kbd" title="计算选中点云的法向（快捷键 N）"><span class="menu-text">法向</span><span class="kbd">N</span></button>
                     <!-- ===== 三维编辑 BEGIN（注释掉这一行即关闭裁剪入口） ===== -->
                     <button id="btn-seg" title="矩形 / 多边形选面并拆分图层（快捷键 C）">裁剪</button>
                     <!-- ===== 三维编辑 END ===== -->
@@ -116,7 +116,7 @@
                 <div class="menu-label">已保存视角</div>
                 <div id="views-list"></div>
                 <div class="menu-sep"></div>
-                <button id="btn-view-add" title="把当前视角存入清单（快捷键 Shift+V）">＋ 新增当前视角<span class="kbd">Shift+V</span></button>
+                <button id="btn-view-add" class="has-kbd" title="把当前视角存入清单（快捷键 Shift+V）"><span class="menu-text">＋ 新增当前视角</span><span class="kbd">Shift+V</span></button>
             </div>
             <!-- ===== 工具菜单 END ===== -->
             <div id="plugin-menu-wrap" class="menu-wrap">
@@ -543,6 +543,7 @@
 
         <div id="view-area">
             <canvas id="gl"></canvas>
+            <canvas id="hud" aria-hidden="true"></canvas>
             <div id="drop-zone-a" class="drop-zone left"><span id="drop-label-a">松开导入到左侧 (A)</span></div>
             <div id="drop-zone-b" class="drop-zone right"><span>松开导入到右侧 (B)</span></div>
             <div class="view-tag left" id="tag-left">左侧 (A)</div>
@@ -823,14 +824,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.2"></script>
-    <script src="js/worker_io.js?v=1.0.5.2"></script>
-    <script src="js/algo.js?v=1.0.5.2"></script>
-    <script src="js/render.js?v=1.0.5.2"></script>
+    <script src="js/core.js?v=1.0.5.3"></script>
+    <script src="js/worker_io.js?v=1.0.5.3"></script>
+    <script src="js/algo.js?v=1.0.5.3"></script>
+    <script src="js/render.js?v=1.0.5.3"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.2"></script>
-    <script src="js/ui.js?v=1.0.5.2"></script>
-    <script src="js/app.js?v=1.0.5.2"></script>
+    <script src="js/optimize.js?v=1.0.5.3"></script>
+    <script src="js/ui.js?v=1.0.5.3"></script>
+    <script src="js/app.js?v=1.0.5.3"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->
