@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.5" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.5" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.5" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.5" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.5" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.5" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.6" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.6" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.6" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.6" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.6" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.6" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -35,6 +35,11 @@
         else { t = localStorage.getItem('viewer3d.theme'); }
 
         if (t === 'light') { document.documentElement.classList.add('theme-light'); }
+
+        // 配色方案（palette）：URL ?pal= 优先，其次 localStorage。default 不加标记。
+        var p = null;
+        try { p = (new URLSearchParams(location.search)).get('pal') || localStorage.getItem('viewer3d.pal'); } catch (e) {}
+        if (p && p !== 'default') { document.documentElement.setAttribute('data-pal', p); }
     }
     catch (e) { /* 隐私模式下 localStorage 会抛，忽略即可（退回深色） */ }
 })();
@@ -71,7 +76,7 @@
             <!-- 视图：高频且安全 -->
             <button id="btn-single" title="合并为单视口（快捷键 1 / 2）">单窗</button>
             <button id="btn-fit" title="按当前数据铺满视口（快捷键 F）">适应</button>
-            <button id="btn-lock-view" title="锁定当前视角：禁止拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换（快捷键 L）">锁定</button>
+            <button id="btn-lock-view" title="只锁定视角：拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换禁用，拾取 / 配准等工具照常用（快捷键 L）">锁定</button>
             <span id="view-lock-chip" class="view-lock-chip hidden">视角已锁定 · L 解锁</span>
 
             <span class="sep"></span>
@@ -102,7 +107,7 @@
             <div id="tool-menu-wrap" class="menu-wrap">
                 <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 法向 / 裁剪 / 合并选中图层 / 视角">工具</button>
                 <div id="tools-menu" class="menu hidden">
-                    <button id="btn-pick" class="has-kbd" title="在数据上取点并测量距离 / 角度（快捷键 P）"><span class="menu-text">拾取</span><span class="kbd">P</span></button>
+                    <button id="btn-pick" class="has-kbd" title="在数据上取点并测量边长 / 角度（快捷键 P）"><span class="menu-text">拾取</span><span class="kbd">P</span></button>
                     <button id="btn-xform" title="手动编辑 4×4 矩阵并应用，可用逆矩阵回退">变换</button>
                     <button id="btn-normals" class="has-kbd" title="计算选中点云的法向（快捷键 N）"><span class="menu-text">法向</span><span class="kbd">N</span></button>
                     <!-- ===== 三维编辑 BEGIN（注释掉这一行即关闭裁剪入口） ===== -->
@@ -413,6 +418,15 @@
                             <span class="k">主题切换</span>
                             <button id="btn-theme" title="切换深色 / 浅色主题（快捷键 T）">浅色</button>
                         </div>
+                        <div class="row">
+                            <span class="k">配色方案</span>
+                            <select id="opt-pal" title="界面配色方案（快捷键 Shift+T 轮换）">
+                                <option value="default">晴日</option>
+                                <option value="emerald">翡翠</option>
+                                <option value="amber">琥珀</option>
+                                <option value="blueprint">蓝图</option>
+                            </select>
+                        </div>
                         <div class="row chk2">
                             <label><span>地面网格 <i class="kbd">G</i></span><input type="checkbox" id="opt-grid" /></label>
                             <label><span>坐标轴 <i class="kbd">A</i></span><input type="checkbox" id="opt-axes" checked /></label>
@@ -551,7 +565,7 @@
             <div class="view-tag left" id="tag-left">左侧 (A)</div>
             <div class="view-tag right" id="tag-right">右侧 (B)</div>
             <div id="split-line"></div>
-            <div id="drop-hint">拖拽 STL / OBJ / PLY / 点云文件到左屏（A）或右屏（B）</div>
+            <div id="drop-hint">拖拽Mesh或点云到左侧或右侧</div>
 
             <!-- 每个视口右下角的比例尺 + 像素尺寸；由 App.updateScaleHud() 按 rect 定位 -->
             <div class="scale-hud" id="scale-hud-0">
@@ -633,6 +647,7 @@
                 </div>
                 <div id="pick-list"></div>
                 <div id="pick-calc"></div>
+                <div id="pick-resize" class="pk-resize" title="拖拽调整拾取窗大小"></div>
             </div>
 
             <div id="sfbar" class="hidden">
@@ -826,14 +841,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.5"></script>
-    <script src="js/worker_io.js?v=1.0.5.5"></script>
-    <script src="js/algo.js?v=1.0.5.5"></script>
-    <script src="js/render.js?v=1.0.5.5"></script>
+    <script src="js/core.js?v=1.0.5.6"></script>
+    <script src="js/worker_io.js?v=1.0.5.6"></script>
+    <script src="js/algo.js?v=1.0.5.6"></script>
+    <script src="js/render.js?v=1.0.5.6"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.5"></script>
-    <script src="js/ui.js?v=1.0.5.5"></script>
-    <script src="js/app.js?v=1.0.5.5"></script>
+    <script src="js/optimize.js?v=1.0.5.6"></script>
+    <script src="js/ui.js?v=1.0.5.6"></script>
+    <script src="js/app.js?v=1.0.5.6"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

@@ -516,8 +516,8 @@
      * 改动三条：
      *   1. 6 色并且刻意拉开色相 —— 原来是 4 个同色系的蓝（200°~215°），
      *      第 5 个图层就开始撞色，而人眼对同色系内的细微差别几乎不敏感；
-     *   2. 浅色一套整体压深 20~30%：白底上 `#6fc3ff` / `#8fb9ff` 的对比度只有 1.6:1，
-     *      轮廓直接发虚；
+     *   2. 浅色一套整体压深 15%：折中方案，色相与索引不变，切主题时跳变明显小于
+     *      旧方案的 20~30%；代价是白底对比度从 3.2~6.7 降到 2.0~4.1，仍可辨认；
      *   3. 选色由 `pickColor()` 按当前主题取，切主题时 `recolorLayers()` 会把
      *      "没被手动改过色"的图层换到另一套的同索引位置。 */
     var PALETTE = {
@@ -527,9 +527,9 @@
             S: ['#8fd694', '#a9d46e', '#5fd0a8', '#7ed957', '#b7d95c', '#57c98b']
         },
         light: {
-            A: ['#1f6fd0', '#0e8a78', '#5b47c4', '#1a86b8', '#3a5fd0', '#0f7f9c'],
-            B: ['#c47a10', '#c0452a', '#b38900', '#b85f2c', '#c2622f', '#a86a1a'],
-            S: ['#2f8f4a', '#5a8f1c', '#1a8a68', '#3d8f2a', '#6f8f20', '#1d8a56']
+            A: ['#418bd9', '#27ad9a', '#8477d9', '#41abd9', '#5e78d9', '#309bb6'],
+            B: ['#d9983c', '#d9684e', '#d9b257', '#cf7f5b', '#d98868', '#c59640'],
+            S: ['#7ab67e', '#90b45e', '#51b18f', '#6bb84a', '#9cb84e', '#4aab76']
         }
     };
 
@@ -4250,11 +4250,18 @@
         var shadows = hudParseBoxShadow(s.boxShadow);
         hudDrawShadow(g, r, shadows, rad);
         hudDrawBackdrop(g, r, s, rad);
+        /* 背景按边框宽度内缩后再填（等效 CSS 背景裁到边框盒内侧）：
+         * 否则圆角胶囊的白底会从彩色描边外露出一档，形成"描边外白圈"。
+         * 无描边时 bw=0，退化为原来的整盒填充，行为不变。 */
+        var bw = Math.max(parseFloat(s.borderTopWidth) || 0, parseFloat(s.borderBottomWidth) || 0,
+            parseFloat(s.borderLeftWidth) || 0, parseFloat(s.borderRightWidth) || 0);
+        var bgR = { x: r.x + bw, y: r.y + bw, w: Math.max(0, r.w - 2 * bw), h: Math.max(0, r.h - 2 * bw) };
+        var bgRad = Math.max(0, rad - bw);
         if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
             s.backgroundColor !== 'transparent')
         {
             g.fillStyle = s.backgroundColor;
-            hudPathRoundRect(g, r, rad);
+            hudPathRoundRect(g, bgR, bgRad);
             g.fill();
         }
         var grad = hudParseLinearGradient(s.backgroundImage, r);
@@ -4266,7 +4273,7 @@
                 lg.addColorStop(Math.max(0, Math.min(1, grad.stops[i].at)), grad.stops[i].color);
             }
             g.fillStyle = lg;
-            hudPathRoundRect(g, r, rad);
+            hudPathRoundRect(g, bgR, bgRad);
             g.fill();
         }
         hudDrawInsetShadow(g, r, shadows, rad);
@@ -5453,40 +5460,56 @@
     };
 
     /* 主题：同步 CSS（body class）与 WebGL 画布底色 */
+    /* 从 CSS 变量取一条颜色 → [r,g,b] 0..1。支持 #rgb / #rrggbb；取不到回退 fallback。 */
+    function cssTri(name, fallback)
+    {
+        var raw = (global.getComputedStyle(document.documentElement).getPropertyValue(name) || '').trim();
+        if (raw.charAt(0) === '#')
+        {
+            var h = raw;
+            if (h.length === 4) { h = '#' + h[1] + h[1] + h[2] + h[2] + h[3] + h[3]; }
+            return [parseInt(h.substr(1, 2), 16) / 255, parseInt(h.substr(3, 2), 16) / 255, parseInt(h.substr(5, 2), 16) / 255];
+        }
+        return fallback;
+    }
+
     App.prototype.setTheme = function (light)
     {
         light = !!light;
         this.settings.themeLight = light;
-        // 与 CSS 的 --bg-deep 对齐：#eef1f5 / #0d1117
-        /* 用户没自定义背景时才套主题色；自定义过就保留，避免切主题把选好的色冲掉 */
-        if (!this.settings.bgCustom)
-        {
-            this.settings.bg = light ? [0.933, 0.945, 0.961] : [0.051, 0.067, 0.090];
-            var bgInp = document.getElementById('opt-bg');
-            if (bgInp) { bgInp.value = light ? '#eef1f5' : '#0d1117'; }
-        }
-
-        // 网格线与 ghost 叠加都是 WebGL 画的，跟着主题走
-        // （浅色画布上浅灰 + 16% 透明度几乎不可见，改用更深的中灰并提高不透明度）
-        if (this.renderer)
-        {
-            this.renderer.gridColor = light ? [0.72, 0.76, 0.82] : [0.22, 0.26, 0.32];
-            this.renderer.ghostColor = light ? [0.42, 0.47, 0.55] : [0.62, 0.68, 0.78];
-            this.renderer.ghostAlpha = light ? 0.26 : 0.16;
-        }
-
-        /* 图层色跟着主题走：深色的亮蓝/亮橙在白底上会发虚，
-         * 由 recolorLayers 把「没被手动改过色」的图层换到另一套色卡的同索引位置。
-         * 放在 applyTheme 之前 —— CSS 变量先切，图层色再跟上，避免中间态闪一下。 */
-        this.recolorLayers();
-
+        /* 先把 HTML 主题标记落到位（class 与 palette 属性都在 <html> 上），
+         * 之后再读 computed CSS 变量，保证画布/网格/ghost 取到的是目标主题的色，
+         * 而不是旧值。 */
         if (global.MV.ui && global.MV.ui.applyTheme)
         {
             global.MV.ui.applyTheme(light);
         }
 
-        /* 范围条/标量条等 canvas 控件要随主题重画，但同步 renderProps 在快速连点
-         * 时会反复重建 DOM。延后到 rAF，与 HUD 重绘合并为一帧一次。 */
+        // 与 CSS 派生色对齐；用户没自定义背景时才套主题色（自定义过就保留）
+        if (!this.settings.bgCustom)
+        {
+            this.settings.bg = cssTri('--canvas-clear', light ? [0.933, 0.945, 0.961] : [0.051, 0.067, 0.090]);
+            var bgInp = document.getElementById('opt-bg');
+            if (bgInp)
+            {
+                var cv = (global.getComputedStyle(document.documentElement).getPropertyValue('--canvas-clear') || '').trim();
+                if (cv) { bgInp.value = cv; }
+            }
+        }
+
+        // 网格 / ghost 由 WebGL 画，跟着主题的 CSS 变量走
+        if (this.renderer)
+        {
+            this.renderer.gridColor = cssTri('--grid', light ? [0.72, 0.76, 0.82] : [0.22, 0.26, 0.32]);
+            this.renderer.ghostColor = cssTri('--ghost', light ? [0.42, 0.47, 0.55] : [0.62, 0.68, 0.78]);
+            var ga = parseFloat(global.getComputedStyle(document.documentElement).getPropertyValue('--ghost-alpha'));
+            this.renderer.ghostAlpha = isFinite(ga) ? ga : (light ? 0.26 : 0.16);
+        }
+
+        /* 图层色跟着主题走：换到对应色卡的同索引位置。放在 CSS 变量生效之后。 */
+        this.recolorLayers();
+
+        /* 范围条/标量条等 canvas 控件要随主题重画；延后到 rAF 与 HUD 合并为一帧一次。 */
         var selfTheme = this;
         global.requestAnimationFrame(function ()
         {
@@ -5503,10 +5526,25 @@
         catch (e) { /* file:// 下可能禁用 */ }
 
         this.markDirty();
-        /* HUD 颜色来自 computed style，主题切换后要重画；
-         * 用 rAF 节流，快速连点只重绘一次（同步 drawHud 会让按钮明显卡顿）。 */
+        /* HUD 颜色来自 computed style，主题切换后要重画；rAF 节流避免连点卡顿。 */
         if (this.scheduleHud) { this.scheduleHud(); }
     };
+
+    /* 配色方案（palette）：default / steel / emerald / amber / acc。
+     * 只改 <html data-pal> 并复用 setTheme 重取画布派生色，结构/布局不变。 */
+    App.prototype.applyPalette = function (pal)
+    {
+        pal = (pal || 'default').toLowerCase();
+        var ok = ['default', 'emerald', 'amber', 'blueprint'];
+        if (ok.indexOf(pal) < 0) { pal = 'default'; }
+        this.settings.palette = pal;
+        if (pal === 'default') { document.documentElement.removeAttribute('data-pal'); }
+        else { document.documentElement.setAttribute('data-pal', pal); }
+        try { global.localStorage.setItem('viewer3d.pal', pal); } catch (e) { /* ignore */ }
+        var sel = document.getElementById('opt-pal'); if (sel) { sel.value = pal; }
+        this.setTheme(this.settings.themeLight);
+    };
+
 
     /* 相机锁有两个来源：框选临时锁与用户锁定；任一为真都禁止视角操作。 */
     App.prototype._syncCameraLock = function ()
@@ -5514,8 +5552,8 @@
         this.cameraLockSeg = !!this.cameraLockSeg;
         this.cameraLockUser = !!this.cameraLockUser;
         this.cameraLocked = this.cameraLockSeg || this.cameraLockUser;
-        /* 拾取光标只跟框选走，用户锁定视角不应改变光标语义。 */
-        if (typeof this.setPickCursor === 'function') { this.setPickCursor(this.cameraLockSeg); }
+        /* 准星跟随所有取点类工具，不跟随用户视角锁。 */
+        if (typeof this._syncPickCursor === 'function') { this._syncPickCursor(); }
     };
 
     App.prototype.setCameraLock = function (on)
@@ -5537,7 +5575,7 @@
         if (global.MV.ui && global.MV.ui.setInfo)
         {
             global.MV.ui.setInfo(next
-                ? '视角已锁定：拖动 / 滚轮 / 立方体 / 适应 / 回正 / 视角切换暂不可用，按 L 或点「锁定」按钮解锁'
+                ? '视角已锁定：拖动 / 滚轮 / 立方体 / 适应 / 回正 / 视角切换暂不可用；拾取 / 配准等工具照常可用，按 L 或点「锁定」按钮解锁'
                 : '视角已解锁', true);
         }
         return next;
@@ -5568,8 +5606,29 @@
         {
             if (self.cameraLocked)
             {
-                self.notifyViewLocked('拖动视角');
-                return;                          // 锁定期间不响应旋转/平移
+                if (!self.userViewLocked)
+                {
+                    self.notifyViewLocked('拖动视角');
+                    return;                      // 框选临时锁：视口整体让给框选工具
+                }
+                /* 用户锁只锁相机：左键单击仍要选层 / 拾取 / 取点，
+                 * 只是不能再借此启动旋转或平移。记下轻量单击状态交给 endDrag。 */
+                if (e.button === 0)
+                {
+                    self.lastActiveView = self.viewIndexAt(e.clientX);
+                    self.drag = {
+                        vi: self.lastActiveView,
+                        mode: 'orbit',
+                        x: e.clientX,
+                        y: e.clientY,
+                        sx: e.clientX,
+                        sy: e.clientY,
+                        moved: 0,
+                        viewLocked: true
+                    };
+                    try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+                }
+                return;
             }
             if (e.button !== 0 && e.button !== 1 && e.button !== 2)
             {
@@ -5603,6 +5662,13 @@
             d.x = e.clientX;
             d.y = e.clientY;
             d.moved += Math.abs(dx) + Math.abs(dy);
+
+            if (d.viewLocked)
+            {
+                /* 真正拖动了才提示，单击取点不打扰；相机保持不动。 */
+                if (d.moved >= 5) { self.notifyViewLocked('拖动视角'); }
+                return;
+            }
 
             var cam = self.views[d.vi].camera;
             if (d.mode === 'orbit')
@@ -5665,6 +5731,7 @@
             {
                 self.pickMode = false;
                 canvas.style.cursor = '';
+                self._syncPickCursor();
                 self.pickTarget(d.sx, d.sy);
             }
             else if (self.pickInfo && still && !self.suppressPick)
@@ -5700,6 +5767,11 @@
              * 双击必然伴随两次单击，那两次已经各自取了一个点。 */
             if (self.pickInfo || self.suppressPick)
             {
+                return;
+            }
+            if (self.userViewLocked)
+            {
+                self.notifyViewLocked('重设旋转中心');
                 return;
             }
 
@@ -5795,6 +5867,12 @@
         if (qs.indexOf('theme=dark') >= 0) { savedTheme = 'dark'; }
         app.setTheme(savedTheme === 'light');
 
+        // 配色方案：?pal= 优先，其次 localStorage（head 里已预打 data-pal，这里对齐状态）
+        var savedPal = null;
+        try { savedPal = global.localStorage.getItem('viewer3d.pal'); } catch (e) { /* ignore */ }
+        try { savedPal = (new URLSearchParams(global.location.search)).get('pal') || savedPal; } catch (e) { /* ignore */ }
+        app.applyPalette(savedPal && savedPal !== 'default' ? savedPal : (document.documentElement.getAttribute('data-pal') || 'default'));
+
         // 裁剪交互接线：algo 只提供纯逻辑，按钮与键盘都在这里绑
         (function bindSegmentUi()
         {
@@ -5818,6 +5896,24 @@
                     app.setTheme(!app.settings.themeLight);
                 });
             }
+
+            var palSel = document.getElementById('opt-pal');
+            if (palSel)
+            {
+                palSel.addEventListener('change', function () { app.applyPalette(palSel.value); });
+            }
+
+            // Shift+T 轮换配色方案（在输入框内不拦截）
+            global.addEventListener('keydown', function (e)
+            {
+                if (!(e.shiftKey && (e.key === 'T' || e.key === 't'))) { return; }
+                var tag = (e.target && e.target.tagName || '').toLowerCase();
+                if (tag === 'input' || tag === 'select' || tag === 'textarea') { return; }
+                e.preventDefault();
+                var order = ['default', 'emerald', 'amber', 'blueprint'];
+                var i = order.indexOf(app.settings.palette || 'default');
+                app.applyPalette(order[(i + 1) % order.length]);
+            });
 
             on('btn-seg', function () { A.setMode('rect'); });
             on('seg-btn-rect', function () { A.setMode('rect'); });

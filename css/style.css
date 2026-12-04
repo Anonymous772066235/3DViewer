@@ -30,6 +30,13 @@
     --split:      rgba(88, 166, 255, .42);
     --split-glow: rgba(88, 166, 255, .18);
 
+    /* 画布派生色：由 app.setTheme 读取，驱动 WebGL 清屏/网格/ghost，
+       这样"配色方案"能整体换肤（含 3D 视口），而不是只换 HTML 面板。 */
+    --canvas-clear: #0d1117;
+    --grid:         #384252;
+    --ghost:        #9eafc7;
+    --ghost-alpha:  .16;
+
     /* ---- 模块层级：三层纵向结构 ----
      * chrome（顶栏 / 状态栏）最沉 → pane（侧栏）居中 → bg-deep（画布）
      * 这样"工具条 / 面板 / 视口"三个区域一眼能分开，而不用靠粗边框。 */
@@ -74,6 +81,11 @@ html.theme-light {
     /* 浅色下用深蓝，透明度降低 —— 纸白背景上过饱和会显得脏 */
     --split:      rgba(9, 105, 218, .34);
     --split-glow: rgba(9, 105, 218, .12);
+
+    --canvas-clear: #eef1f5;
+    --grid:         #b8c2d1;
+    --ghost:        #6b788c;
+    --ghost-alpha:  .26;
 
     color-scheme: light;
 
@@ -142,7 +154,7 @@ body {
     gap: 18px;
     padding: 0 14px;
     background: linear-gradient(180deg, var(--bg), var(--bg-deep));
-    border-bottom: 1px solid var(--line);
+    border-bottom: 1px solid var(--divider);
 }
 
 .brand {
@@ -266,7 +278,7 @@ button.danger-btn:hover {
     width: 312px;
     flex: 0 0 312px;
     background: var(--bg-deep);
-    border-right: 1px solid var(--line);
+    border-right: 1px solid var(--divider);
     overflow-y: auto;
     overflow-x: hidden;
 }
@@ -702,6 +714,7 @@ button.mini {
 /* HUD 是同步手绘副本；隐藏的 DOM 动画只会让快照读到过渡中间色。 */
 #view-area.hud-mode button,
 #view-area.hud-mode input,
+#view-area.hud-mode #split-line,
 #view-area.hud-mode .pick-mark,
 #view-area.hud-mode #pickbar,
 #view-area.hud-mode #sfbar,
@@ -716,17 +729,18 @@ button.mini {
     cursor: grabbing;
 }
 
-/* 拾取 / 选点模式的光标：贯穿式细十字 + 中心点。
+/* 拾取 / 选点模式的光标：沿用原高亮十字，只把交点留空。
  *
- * 取 CAD 与工程软件的经典做法 —— 十字线延伸到光标边缘，
- * 方便对齐孔位、边缘这类有方向性的特征；中心点标出精确采样位置。
- * 黑描边（0.45 透明）+ 白线双层，深色浅色背景都能看清。
- * 热点 (13,13) 与十字交点、中心点重合，"光标画在哪就取在哪"。
+ * 原样式：黑描边（0.9 透明）+ 青色线双层，深色浅色主题下颜色不变。
+ * 现将贯穿十字在中心断开，不再画实心点 / 空心环，露出被对齐的特征；
+ * 用四条 <line> 而不是多子路径 <path> —— 后者在 data URI 中解码失败，
+ * 会静默退回系统 crosshair（颜色随主题 / 背景变化）。
+ * 热点 (13,13) 仍落在交点，"光标画在哪就取在哪"。
  *
  * 回退值用 crosshair：SVG data URI 在极少数环境下会被拒，
  * 那种情况下退回系统准星，语义不变。 */
 #gl.picking {
-    cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='26'%3E%3Cg stroke='%23000000' stroke-opacity='0.9' stroke-width='4.6' stroke-linecap='round'%3E%3Cpath d='M13 1v24M1 13h24'/%3E%3C/g%3E%3Cg stroke='%2300d4ff' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M13 1v24M1 13h24'/%3E%3C/g%3E%3Ccircle cx='13' cy='13' r='2.6' fill='%2300d4ff' stroke='%23000000' stroke-opacity='0.9' stroke-width='1.1'/%3E%3C/svg%3E") 13 13, crosshair;
+    cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='26' height='26'%3E%3Cg stroke='%23000000' stroke-opacity='0.9' stroke-width='4.6' stroke-linecap='round'%3E%3Cline x1='13' y1='1' x2='13' y2='9'/%3E%3Cline x1='13' y1='17' x2='13' y2='25'/%3E%3Cline x1='1' y1='13' x2='9' y2='13'/%3E%3Cline x1='17' y1='13' x2='25' y2='13'/%3E%3C/g%3E%3Cg stroke='%2300d4ff' stroke-width='2.2' stroke-linecap='round'%3E%3Cline x1='13' y1='1' x2='13' y2='9'/%3E%3Cline x1='13' y1='17' x2='13' y2='25'/%3E%3Cline x1='1' y1='13' x2='9' y2='13'/%3E%3Cline x1='17' y1='13' x2='25' y2='13'/%3E%3C/g%3E%3C/svg%3E") 13 13, crosshair;
 }
 
 #split-line {
@@ -736,7 +750,7 @@ button.mini {
     bottom: 0;
     width: 4px;
     margin-left: -2px;          /* 宽度变了，重新居中 */
-    background: var(--split);
+    background: var(--divider);
     box-shadow: 0 0 6px var(--split-glow);
     pointer-events: auto;       /* 可拖动 */
     cursor: col-resize;
@@ -756,8 +770,8 @@ button.mini {
 
 #split-line:hover,
 body.split-dragging #split-line {
-    background: var(--accent);
-    box-shadow: 0 0 10px var(--split-glow);
+    background: var(--divider-strong);   /* 反馈用中性加强色，不变成主题色 */
+    box-shadow: 0 0 6px rgba(0, 0, 0, .35);
 }
 
 body.split-dragging {
@@ -1295,10 +1309,17 @@ button.danger:hover {
     position: absolute;
     right: 16px;
     top: 14px;
-    width: 272px;
-    max-height: 62%;
-    overflow-y: auto;
-    padding: 8px 10px 8px 10px;
+    width: 322px;
+    height: 420px;
+    min-width: 262px;
+    min-height: 190px;
+    max-width: 660px;
+    max-height: 88%;
+    overflow: hidden;            /* 内部滚动交给 #pick-list；外层裁圆角 */
+    display: flex;
+    flex-direction: column;
+    resize: none;               /* 用自定义右下角手柄缩放（见 .pk-resize） */
+    padding: 8px 10px 10px 10px;
     background: rgba(17, 21, 27, 0.92);
     border: 1px solid var(--line);
     border-radius: 5px;
@@ -1311,11 +1332,32 @@ button.danger:hover {
     display: none;
 }
 
+/* 右下角缩放手柄：斜纹三角，光标 nwse-resize，hover 提亮 */
+.pk-resize {
+    position: absolute;
+    right: 1px;
+    bottom: 1px;
+    width: 16px;
+    height: 16px;
+    cursor: nwse-resize;
+    touch-action: none;
+    opacity: .45;
+    background: repeating-linear-gradient(135deg,
+        var(--dim) 0, var(--dim) 1.5px, transparent 1.5px, transparent 4px);
+    clip-path: polygon(100% 0, 100% 100%, 0 100%);
+    border-bottom-right-radius: 5px;
+}
+.pk-resize:hover, .pk-resize.dragging { opacity: .9; }
+
+/* 顶栏固定：不参与滚动 */
 .pick-head {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-bottom: 6px;
+    padding-bottom: 7px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--bg-hover);
     color: var(--text);
     cursor: move;             /* 标题栏可拖动整个拾取窗 */
     touch-action: none;
@@ -1323,7 +1365,11 @@ button.danger:hover {
 
 .pick-head span {
     flex: 1 1 auto;
-    font-weight: 600;
+    font-size: 19px;          /* 明显大于「清空」按钮(12px)，确立主标题层级 */
+    font-weight: 800;
+    letter-spacing: .5px;
+    line-height: 1.1;
+    color: var(--text);
 }
 
 .pick-row {
@@ -1340,7 +1386,7 @@ button.danger:hover {
     white-space: nowrap;
 }
 
-/* 参与了距离 / 角度计算的那几行：与三维标记同色系 */
+/* 参与了边长 / 角度计算的那几行：与三维标记同色系 */
 .pick-title-active {
     color: #ff9f4a;
     font-weight: 600;
@@ -1362,13 +1408,56 @@ button.danger:hover {
     line-height: 14px;
 }
 
-.pick-info {
-    color: var(--text);
-    white-space: pre-line;
+/* 拾取信息：坐标/法向按列对齐 —— 标签列定宽，括号、逗号、每个分量都是
+ * 固定宽度网格列并右对齐，使上下多行的括号与逗号严格对齐。
+ * 数字用等宽 + tabular-nums；坐标 3 位小数、法向 6 位小数。 */
+.pick-info { color: var(--text); }
+
+/* 单值行（标签 / 标量） */
+.pk-line {
+    display: grid;
+    grid-template-columns: 30px auto;
+    align-items: baseline;
+    column-gap: 6px;
+    padding: 1px 0;
+}
+.pk-k { color: var(--dim); font-size: 10px; }
+.pk-val {
+    font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
+    color: var(--text-2);
+    font-weight: 600;
 }
 
+/* 向量行（坐标 / 法向）：固定 8 列网格，多行严格对齐 */
+.pk-vecline {
+    display: grid;
+    grid-template-columns: 30px .8em 9ch .7em 9ch .7em 9ch .8em;
+    align-items: baseline;
+    column-gap: 1px;
+    padding: 1px 0;
+    font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: var(--text);
+}
+.pk-vecline .par,
+.pk-vecline .sep { color: var(--dim); font-weight: 600; text-align: center; }
+.pk-vecline .n { text-align: right; overflow: hidden; }
+
+/* 列表区：占据剩余高度并内部滚动，新点自动滚到底（见 ui.js） */
+#pick-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+#pick-list::-webkit-scrollbar { width: 8px; }
+#pick-list::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+#pick-list::-webkit-scrollbar-track { background: transparent; }
+
 #pick-calc {
+    flex: 0 0 auto;          /* 常驻底部，不随列表滚走 */
     margin-top: 8px;
     padding: 6px 8px 7px;
     border: 1px solid var(--line);
@@ -1383,55 +1472,76 @@ button.danger:hover {
 }
 
 .calc-head {
-    margin-bottom: 3px;
+    margin-bottom: 5px;
     color: var(--warn);
-    font-size: 10px;
-    font-weight: 700;
+    font-size: 12px;
+    font-weight: 800;
     letter-spacing: .5px;
 }
 
 .calc-row {
     display: grid;
-    grid-template-columns: 30px 1fr auto;
+    grid-template-columns: 34px 1fr auto;
     align-items: baseline;
-    column-gap: 6px;
-    padding: 2px 0;
+    column-gap: 8px;
+    padding: 4px 0;
 }
 
 .calc-row + .calc-row {
-    border-top: 1px solid var(--bg-soft);
+    border-top: 1px solid var(--bg-hover);
 }
 
 .calc-row.calc-wide {
-    grid-template-columns: 30px 1fr;
+    grid-template-columns: 34px 1fr;
+    border-top: 1px solid var(--bg-hover);
+    margin-top: 2px;
+    padding-top: 5px;
 }
 
 .calc-label {
     color: var(--text-2);
-    font-size: 10px;
+    font-size: 11px;
+    font-weight: 600;
 }
 
 .calc-expr,
 .calc-detail {
     overflow: hidden;
-    white-space: nowrap;
     text-overflow: ellipsis;
+    font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+}
+
+.calc-detail {
+    overflow: visible;
+    white-space: pre;
 }
 
 .calc-expr {
-    color: var(--text-2);
+    color: var(--dim);
+    font-family: inherit;
 }
 
 .calc-value {
     color: var(--warn);
-    font-size: 12px;
-    font-weight: 700;
+    font-size: 15px;
+    font-weight: 900;
     text-align: right;
+    font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
 }
 
 .calc-detail {
     color: var(--text);
     font-weight: 600;
+    font-size: 11px;
+}
+
+/* 最近两点边长：与旧的「距离」主结果同级突出，但留在边长行内 */
+.calc-detail .calc-recent {
+    color: var(--warn);
+    font-weight: 900;
+    font-size: 13px;
 }
 
 /* ---------- 顶栏工具下拉菜单 ---------- */
@@ -3031,7 +3141,7 @@ html.theme-light #p-sfhist.sf-ruler {
     white-space: nowrap;
     color: var(--mark-c);
     background: var(--mark-bg);
-    border: 2px solid var(--mark-c);
+    border: 3px solid var(--mark-c);   /* 3px 加粗描边：盖住圆角处白底外溢，深浅一致 */
     box-shadow: 0 2px 8px rgba(0, 0, 0, .52), 0 0 0 1px rgba(255, 255, 255, .05) inset;
     backdrop-filter: blur(6px) saturate(1.15);
     -webkit-backdrop-filter: blur(6px) saturate(1.15);
@@ -3055,10 +3165,10 @@ html.theme-light #p-sfhist.sf-ruler {
     box-shadow: 0 0 0 2px var(--mark-halo);
 }
 
-/* 字母与数字同一套字体度量（字号/字重/字距都继承 .pick-mark），
- * 只留一点透明度差异做层次 —— 之前字母小一号，看起来像"没对齐"。 */
+/* 字母与数字同一套字体度量（字号/字重都继承 .pick-mark），
+ * 字母不再降透明度 —— 之前 .86 让 P/R/A 比数字看着"细一档"。 */
 .pick-mark .pm-tag {
-    opacity: .86;
+    opacity: 1;
     margin-right: 1px;
 }
 
@@ -3082,7 +3192,7 @@ html.theme-light #p-sfhist.sf-ruler {
     --mark-halo: rgba(130, 80, 223, .16);
 }
 
-/* 更早的拾取点只作参照（不参与最近 3 个的距离 / 角度计算） */
+/* 更早的拾取点只作参照（不参与最近 3 个的边长 / 角度计算） */
 .pick-mark.pick.idle {
     --mark-c: #5b6572;
     --mark-halo: rgba(91, 101, 114, .14);
@@ -3916,7 +4026,7 @@ button.primary:disabled {
 /* ---- 顶栏：纯 chrome 底，下沿一条明确的分界线 ---- */
 #topbar {
     background: var(--chrome);
-    border-bottom: 1px solid var(--chrome-edge);
+    border-bottom: 1px solid var(--divider);
     box-shadow: 0 1px 0 rgba(0, 0, 0, 0.18);
 }
 
@@ -3938,19 +4048,20 @@ html.theme-light #topbar {
     border-top: 1px solid var(--divider-ghost);
 }
 
-/* ---- 侧栏拖拽条：5px 命中区，但常驻画一条 1px 可见的线 ---- */
+/* ---- 侧栏拖拽条：5px 命中区 ----
+ * 用侧栏同色(--pane)填满整条，分隔线画在**右缘**紧贴视口（inset -2px），
+ * 这样线右侧不再有"深色空隙带"，交界只剩一条干净分隔线。 */
 #sidebar-resizer {
-    background: transparent;
-    /* 一条 2px 实线，贴在侧栏右边缘（拖拽条本身 5px 宽，只画左边 2px） */
-    box-shadow: inset 2px 0 0 var(--divider-strong);
+    background: var(--pane);
+    box-shadow: inset -2px 0 0 var(--divider);
 }
 
 #sidebar-resizer:hover,
 #sidebar-resizer.dragging {
-    /* 悬停只把那条线变成强调色，不整块变蓝（整块变蓝像"一条粗蓝条"） */
-    background: transparent;
+    /* 悬停只把右缘那条线变成强调色，不整块变蓝 */
+    background: var(--pane);
     opacity: 1;
-    box-shadow: inset 2px 0 0 var(--accent);
+    box-shadow: inset -2px 0 0 var(--accent);
 }
 
 /* ---- 双视图分隔线 ----
@@ -3960,37 +4071,25 @@ html.theme-light #topbar {
  * 旧版浅色下白描边叠在中灰上几乎融进背景，深色下也不够跳。
  * 两侧各 1px 描边 + 中间 2px 实色，总宽仍 4px（原 2px+伪元素命中区）。 */
 #split-line {
-    background: linear-gradient(to right,
-        rgba(0, 0, 0, 0.55) 0,
-        rgba(0, 0, 0, 0.55) 1px,
-        #8496a8 1px,
-        #8496a8 3px,
-        rgba(0, 0, 0, 0.55) 3px,
-        rgba(0, 0, 0, 0.55) 4px);
-    box-shadow: 0 0 6px rgba(0, 0, 0, 0.45);
+    background: var(--divider);
+    box-shadow: 0 0 6px rgba(0, 0, 0, 0.35);
 }
 
 html.theme-light #split-line {
-    background: linear-gradient(to right,
-        rgba(255, 255, 255, 0.95) 0,
-        rgba(255, 255, 255, 0.95) 1px,
-        #4a5b6b 1px,
-        #4a5b6b 3px,
-        rgba(255, 255, 255, 0.95) 3px,
-        rgba(255, 255, 255, 0.95) 4px);
-    box-shadow: 0 1px 4px rgba(23, 35, 48, 0.28);
+    background: var(--divider);
+    box-shadow: 0 0 6px rgba(23, 35, 48, 0.16);
 }
 
 #split-line:hover,
 body.split-dragging #split-line {
-    background: var(--accent);
-    box-shadow: 0 0 10px var(--split-glow);
+    background: var(--divider-strong);   /* 反馈用中性加强色，不变成主题色 */
+    box-shadow: 0 0 8px rgba(0, 0, 0, .30);
 }
 
 /* ---- 状态栏：与顶栏同一层 chrome，上沿同样有分界线 ---- */
 #statusbar {
     background: var(--chrome);
-    border-top: 1px solid var(--chrome-edge);
+    border-top: 1px solid var(--divider);
 }
 
 /* 展开日志时状态栏整体抬升一层，避免和画布糊在一起 */
@@ -4088,3 +4187,108 @@ html.theme-light #sidebar .panel-tabs {
     color: var(--dim);
     font-size: 11px;
 }
+
+
+
+
+
+
+
+
+
+/* ==================== 多配色方案 palette / 只改颜色 ====================
+ 设计: 中性色阶带温度倾向; "主交互色 accent + 专属信号色 signal"双色系统;
+ signal 用于激活拾取, 并从图层数据色板里避让. 三条结构分隔线(左/中/底)统一用 --divider.
+ 图层 36 色数据色板(JS PALETTE)已按 WCAG 校验, 主题不改. default=原蓝(顶部). 切换: 下拉 / ?pal= / Shift+T.
+
+/* emerald · 翡翠 (green) */
+html[data-pal="emerald"] {
+  --bg-deep:#0b100e; --bg:#111a15; --bg-soft:#18221d; --bg-hover:#212f27;
+  --line:#294034; --line-soft:#18221d; --text:#dff0e6; --text-2:#bcd6c6; --dim:#7f9a89;
+  --accent:#34c98e; --accent-2:#34c98e; --accent-hi:#54d2a0; --accent-lo:#2aa172;
+  --accent-soft:rgba(52, 201, 142, 0.16); --ok:#34c98e; --warn:#ddab3a; --danger:#ff5d5d;
+  --signal:#e0a03a;
+  --chrome:#070b09; --chrome-edge:#1f3128; --pane:#121b16;
+  --divider:#3f6a52; --divider-strong:#6c907b; --divider-ghost:#1c2b23;
+  --split:rgba(224, 160, 58, 0.46); --split-glow:rgba(224, 160, 58, 0.16);
+  --canvas-clear:#0b100e; --grid:#2c4034; --ghost:#7f9a8c; --ghost-alpha:.18;
+  color-scheme:dark;
+}
+html[data-pal="emerald"].theme-light {
+  --bg-deep:#e7f1ea; --bg:#ffffff; --bg-soft:#f0f6f2; --bg-hover:#e4efe8;
+  --line:#c9ddd0; --line-soft:#f0f6f2; --text:#0f2318; --text-2:#22402f; --dim:#5c7466;
+  --accent:#128a52; --accent-2:#128a52; --accent-hi:#389d6e; --accent-lo:#0e6e42;
+  --accent-soft:rgba(18, 138, 82, 0.16); --ok:#128a52; --warn:#8a5a00; --danger:#c62828;
+  --signal:#e0a03a;
+  --chrome:#dbe9e0; --chrome-edge:#dfebe3; --pane:#ffffff;
+  --divider:#8fb9a0; --divider-strong:#6b8f7a; --divider-ghost:#e7f0ea;
+  --split:rgba(224, 160, 58, 0.46); --split-glow:rgba(224, 160, 58, 0.16);
+  --canvas-clear:#eef4ef; --grid:#c8ddd0; --ghost:#5f7a6c; --ghost-alpha:.26;
+  color-scheme:light;
+}
+html[data-pal="emerald"] .pick-mark.ref{--mark-c:#17806f;--mark-halo:rgba(23, 128, 111, 0.16)}
+html[data-pal="emerald"] .pick-mark.dst{--mark-c:#a86a15;--mark-halo:rgba(168, 106, 21, 0.16)}
+html[data-pal="emerald"] .pick-mark.pick.active{--mark-c:#e0a03a;--mark-halo:rgba(224, 160, 58, 0.16)}
+html[data-pal="emerald"] .pick-mark.pick.idle{--mark-c:#566b60;--mark-halo:rgba(86, 107, 96, 0.14)}
+
+/* amber · 暖琥珀 (warm-gold) */
+html[data-pal="amber"] {
+  --bg-deep:#141008; --bg:#1c1710; --bg-soft:#251f15; --bg-hover:#2f281a;
+  --line:#3a3222; --line-soft:#251f15; --text:#f2e8d6; --text-2:#dacbb0; --dim:#9d8f74;
+  --accent:#e6a94a; --accent-2:#e6a94a; --accent-hi:#eab767; --accent-lo:#b8873b;
+  --accent-soft:rgba(230, 169, 74, 0.16); --ok:#86bd6f; --warn:#e6a94a; --danger:#ef6a5f;
+  --signal:#4a9fd0;
+  --chrome:#0d0a05; --chrome-edge:#2e271b; --pane:#1d1810;
+  --divider:#5a4d34; --divider-strong:#857861; --divider-ghost:#2a2318;
+  --split:rgba(74, 159, 208, 0.46); --split-glow:rgba(74, 159, 208, 0.16);
+  --canvas-clear:#141008; --grid:#3a3222; --ghost:#a89c80; --ghost-alpha:.18;
+  color-scheme:dark;
+}
+html[data-pal="amber"].theme-light {
+  --bg-deep:#f2ebdf; --bg:#fffdf8; --bg-soft:#f6f0e6; --bg-hover:#ece2d2;
+  --line:#dccfb6; --line-soft:#f6f0e6; --text:#241d12; --text-2:#4a4130; --dim:#8a7d66;
+  --accent:#a86a15; --accent-2:#a86a15; --accent-hi:#b6823a; --accent-lo:#865511;
+  --accent-soft:rgba(168, 106, 21, 0.16); --ok:#3f7d3a; --warn:#96650b; --danger:#c0392b;
+  --signal:#4a9fd0;
+  --chrome:#e7ddca; --chrome-edge:#eae1d0; --pane:#fffdf8;
+  --divider:#c3a97e; --divider-strong:#968260; --divider-ghost:#efe8da;
+  --split:rgba(74, 159, 208, 0.46); --split-glow:rgba(74, 159, 208, 0.16);
+  --canvas-clear:#f3ecdf; --grid:#d8ccba; --ghost:#8a7d66; --ghost-alpha:.26;
+  color-scheme:light;
+}
+html[data-pal="amber"] .pick-mark.ref{--mark-c:#4a9fd0;--mark-halo:rgba(74, 159, 208, 0.16)}
+html[data-pal="amber"] .pick-mark.dst{--mark-c:#a86a15;--mark-halo:rgba(168, 106, 21, 0.16)}
+html[data-pal="amber"] .pick-mark.pick.active{--mark-c:#4a9fd0;--mark-halo:rgba(74, 159, 208, 0.16)}
+html[data-pal="amber"] .pick-mark.pick.idle{--mark-c:#6f6552;--mark-halo:rgba(111, 101, 82, 0.14)}
+
+/* blueprint · 蓝图 (navy-engineering) */
+html[data-pal="blueprint"] {
+  --bg-deep:#0a1120; --bg:#101a2e; --bg-soft:#17243c; --bg-hover:#1f3050;
+  --line:#274060; --line-soft:#17243c; --text:#dbe7f8; --text-2:#b7c9e6; --dim:#7a93b8;
+  --accent:#3bc0e8; --accent-2:#3bc0e8; --accent-hi:#5acaec; --accent-lo:#2f9aba;
+  --accent-soft:rgba(59, 192, 232, 0.16); --ok:#34d0a0; --warn:#f2b13c; --danger:#ff6b6b;
+  --signal:#f2701f;
+  --chrome:#070d1a; --chrome-edge:#1e314c; --pane:#111c30;
+  --divider:#2f5586; --divider-strong:#5f7ea6; --divider-ghost:#1a2b45;
+  --split:rgba(242, 112, 31, 0.46); --split-glow:rgba(242, 112, 31, 0.16);
+  --canvas-clear:#0a1120; --grid:#274060; --ghost:#7a93b8; --ghost-alpha:.18;
+  color-scheme:dark;
+}
+html[data-pal="blueprint"].theme-light {
+  --bg-deep:#dfe9f6; --bg:#eaf1fa; --bg-soft:#e3edf8; --bg-hover:#d4e3f4;
+  --line:#b9cfe8; --line-soft:#e3edf8; --text:#14304e; --text-2:#2a4c72; --dim:#5b7fa6;
+  --accent:#1273b8; --accent-2:#1273b8; --accent-hi:#3889c3; --accent-lo:#0e5c93;
+  --accent-soft:rgba(18, 115, 184, 0.16); --ok:#0f7a5c; --warn:#8a5a00; --danger:#c22e2e;
+  --signal:#f2701f;
+  --chrome:#d3e2f2; --chrome-edge:#cdddef; --pane:#f0f6fc;
+  --divider:#7ba0cf; --divider-strong:#5e81ab; --divider-ghost:#d4e2f2;
+  --split:rgba(242, 112, 31, 0.46); --split-glow:rgba(242, 112, 31, 0.16);
+  --canvas-clear:#e4eefa; --grid:#b9cfe8; --ghost:#5b7fa6; --ghost-alpha:.26;
+  color-scheme:light;
+}
+html[data-pal="blueprint"] .pick-mark.ref{--mark-c:#0e6fbe;--mark-halo:rgba(14, 111, 190, 0.16)}
+html[data-pal="blueprint"] .pick-mark.dst{--mark-c:#f2701f;--mark-halo:rgba(242, 112, 31, 0.16)}
+html[data-pal="blueprint"] .pick-mark.pick.active{--mark-c:#f2701f;--mark-halo:rgba(242, 112, 31, 0.16)}
+html[data-pal="blueprint"] .pick-mark.pick.idle{--mark-c:#5b7fa6;--mark-halo:rgba(91, 127, 166, 0.14)}
+
+#opt-pal:focus{border-color:var(--accent);outline:none}

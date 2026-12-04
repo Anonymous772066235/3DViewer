@@ -2027,13 +2027,21 @@ function pickCandidates(layer, eye, dir, tri)
         else { this.canvas.classList.remove('picking'); }
     };
 
+    /* 光标由四个来源共享：拾取模式、设旋转中心、N-N 选点、框选临时锁。
+     * 用户视角锁不参与：锁定后这些工具照常用，准星不能被锁掉。 */
+    App.prototype._syncPickCursor = function ()
+    {
+        this.setPickCursor(!!(this.pickInfo || this.pickMode ||
+            this.suppressPick || this.cameraLockSeg));
+    };
+
     App.prototype.setPickInfo = function (on)
     {
         this.pickInfo = !!on;
         if (this.pickInfo)
         {
             this.pickPoints = this.pickPoints || [];
-            this.setPickCursor(true);
+            this._syncPickCursor();
             hooks.notify('拾取模式：在数据上单击取点，Esc 退出');
         }
         else
@@ -2044,7 +2052,7 @@ function pickCandidates(layer, eye, dir, tri)
              *     点还在就照样显示，信息栏也留在那儿
              * 下次进入拾取模式还会看到上次的残留。 */
             this.pickPoints = [];
-            this.setPickCursor(false);
+            this._syncPickCursor();
             hooks.notify('已退出拾取模式');
         }
 
@@ -2070,7 +2078,7 @@ function pickCandidates(layer, eye, dir, tri)
         }
 
         this.pickPoints = this.pickPoints || [];
-        /* 不限个数：距离 / 角度取前几个点计算，其余照样在信息栏列出坐标。
+        /* 不限个数：边长 / 角度取最近几个点计算，其余照样在信息栏列出坐标。
          * 原来超过 3 个就 shift() 掉最早的，等于不能多点参照。 */
         this.pickPoints.push(hit);
 
@@ -2089,10 +2097,7 @@ function pickCandidates(layer, eye, dir, tri)
     App.prototype.beginPickCenter = function ()
     {
         this.pickMode = true;
-        if (this.canvas)
-        {
-            this.setPickCursor(true);
-        }
+        this._syncPickCursor();
         hooks.notify('点击模型表面设置旋转中心（Esc 取消）');
     };
 
@@ -2103,10 +2108,8 @@ function pickCandidates(layer, eye, dir, tri)
             return;
         }
         this.pickMode = false;
-        if (this.canvas)
-        {
-            this.canvas.style.cursor = '';
-        }
+        if (this.canvas) { this.canvas.style.cursor = ''; }
+        this._syncPickCursor();
         hooks.notify('已取消设置旋转中心');
     };
 

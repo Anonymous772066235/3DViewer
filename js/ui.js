@@ -3458,7 +3458,7 @@
      * 与 N-N 同一套标签、同一套跟帧，取代原来的 3D 十字：
      * 十字在薄板 / 点云上只有几条 1px 线，几乎看不清；标签能直接给编号，
      * 而且不用关深度测试（DOM 永远在最上层）。
-     * 最近 3 个参与距离 / 角度计算，高亮；更早的做参照，压暗。 */
+     * 最近 3 个参与边长 / 角度计算，高亮；更早的做参照，压暗。 */
 
     function drawToolMarks()
     {
@@ -3892,7 +3892,7 @@
         {
             if (regMode && app.pickInfo && app.setPickInfo) { app.setPickInfo(false); }
             app.suppressPick = regMode;
-            if (app.setPickCursor) { app.setPickCursor(regMode); }
+            if (app._syncPickCursor) { app._syncPickCursor(); }
         }
 
         setInfo(regMode
@@ -5661,8 +5661,8 @@
             b.classList.toggle('active', !!locked);
             b.textContent = '锁定';
             b.title = locked
-                ? '视角已锁定：按 L 或点此解锁'
-                : '锁定当前视角：禁止拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换（快捷键 L）';
+                ? '视角已锁定：拾取 / 配准照常用；按 L 或点此解锁'
+                : '只锁定视角：拖动 / 滚轮 / 立方体 / 适应 / 回正 / 视角切换禁用，拾取 / 配准等工具照常用（快捷键 L）';
         }
         var chip = $('view-lock-chip');
         if (chip) { chip.classList.toggle('hidden', !locked); }
@@ -6477,7 +6477,7 @@
             var row = document.createElement('div');
             row.className = 'pick-row';
 
-            /* 最近三个点参与距离 / 角度计算，列表里也标出来，
+            /* 最近三个点参与边长 / 角度计算，列表里也标出来，
              * 与三维视图里高亮的标记对应。 */
             var inCalc = i >= points.length - 3;
 
@@ -6499,43 +6499,62 @@
             }
             row.appendChild(title);
 
-            var lines = [];
-            lines.push('坐标  ' + fmtNum(h.pos[0]) + ', ' + fmtNum(h.pos[1]) + ', ' + fmtNum(h.pos[2]));
+            var lines = '';
+            function esc(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+            function vecHTML(label, vals, dp){
+                var cols = '<span class="par">(</span>';
+                for (var q = 0; q < vals.length; q++){
+                    if (q) { cols += '<span class="sep">,</span>'; }
+                    cols += '<span class="n">' + vals[q].toFixed(dp) + '</span>';
+                }
+                cols += '<span class="par">)</span>';
+                return '<div class="pk-vecline"><span class="pk-k">' + label + '</span>' + cols + '</div>';
+            }
+            lines += vecHTML('坐标', h.pos, 3);
             if (h.normal)
             {
-                lines.push('法向  ' + fmtNum(h.normal[0]) + ', ' +
-                    fmtNum(h.normal[1]) + ', ' + fmtNum(h.normal[2]));
+                lines += vecHTML('法向', h.normal, 6);
             }
             if (h.tag !== null && h.tag !== undefined)
             {
-                lines.push('标签  ' + fmtNum(h.tag));
+                lines += '<div class="pk-line"><span class="pk-k">标签</span><span class="pk-val">' +
+                    fmtNum(h.tag) + '</span></div>';
             }
             if (h.scalars)
             {
                 for (var si = 0; si < h.scalars.length; si++)
                 {
-                    lines.push(h.scalars[si].name + '  ' + fmtNum(h.scalars[si].value));
+                    lines += '<div class="pk-line"><span class="pk-k">' + esc(h.scalars[si].name) +
+                        '</span><span class="pk-val">' + fmtNum(h.scalars[si].value) + '</span></div>';
                 }
             }
 
             var info = document.createElement('div');
             info.className = 'pick-info';
-            info.textContent = lines.join('\n');
+            info.innerHTML = lines;
             row.appendChild(info);
             list.appendChild(row);
         }
 
-        /* 距离 / 角度取【最近拾取的三个点】，而不是最早的三个。
+        /* 自动优先展示最新点：滚动到底，计算区常驻下方可见。
+         * 用 rAF 等布局完成后再量 scrollHeight。 */
+        if (points.length)
+        {
+            global.requestAnimationFrame(function () { list.scrollTop = list.scrollHeight; });
+        }
+
+        /* 边长 / 角度取【最近拾取的三个点】，而不是最早的三个。
          *
          * 边点边看是这类测量的主要用法：先点一个基准，再连续点几处比较。
          * 用最早的三个会让"刚点的那个点"完全不参与计算，反而要看它就得
-         * 清空重来。现在始终跟着最新的走，编号也如实反映（P4→P5 这样）。 */
+         * 清空重来。现在始终跟着最新的走，编号也如实反映（P4P5 这样）。
+         * 「距离」与最近两点的边长是同一个数，合并为一行，不再重复显示。 */
         var np = points.length;
         var calc = $('pick-calc');
         calc.innerHTML = '';
         calc.classList.toggle('hidden', np < 2);
 
-        /* 主结果（距离/角度）右对齐加粗，副项（分量/边长）同列左对齐：
+        /* 主结果（角度）右对齐加粗，副项（分量/边长）同列左对齐：
          * 扫描时先看到数值，再按标签找细节，不用在纯文本里数空格。 */
         function calcRow(label, expr, value, wide)
         {
@@ -6562,6 +6581,39 @@
             calc.appendChild(row);
         }
 
+        /* 边长行：两点时也显示一段；最近两点那段单独加粗。 */
+        function calcEdgeRow(edges)
+        {
+            var row = document.createElement('div');
+            row.className = 'calc-row calc-wide';
+
+            var k = document.createElement('span');
+            k.className = 'calc-label';
+            k.textContent = '边长';
+
+            var v = document.createElement('span');
+            v.className = 'calc-detail';
+            for (var i = 0; i < edges.length; i++)
+            {
+                if (i) { v.appendChild(document.createTextNode('   ')); }
+                var seg = document.createElement('span');
+                if (edges[i].recent) { seg.className = 'calc-recent'; }
+                seg.textContent = edges[i].name + '  ' + edges[i].value;
+                v.appendChild(seg);
+            }
+
+            row.appendChild(k);
+            row.appendChild(v);
+            calc.appendChild(row);
+        }
+
+        function padL(s, n){ s = String(s); while (s.length < n) { s = ' ' + s; } return s; }
+        function vecStr(vals, dp){
+            var out = [];
+            for (var q = 0; q < vals.length; q++){ out.push(padL(vals[q].toFixed(dp), 10)); }
+            return '(' + out.join(', ') + ')';
+        }
+
         if (np >= 2)
         {
             var head = document.createElement('div');
@@ -6571,20 +6623,21 @@
 
             var a = points[np - 2].pos;
             var b = points[np - 1].pos;
-            calcRow('距离', 'P' + (np - 1) + '\u2192P' + np, fmtNum(vecLen(a, b)));
-            calcRow('\u0394', 'x ' + fmtNum(b[0] - a[0]) +
-                '   y ' + fmtNum(b[1] - a[1]) +
-                '   z ' + fmtNum(b[2] - a[2]), '', true);
-        }
-        if (np >= 3)
-        {
-            var p1 = points[np - 3].pos;
-            var p2 = points[np - 2].pos;
-            var p3 = points[np - 1].pos;
-            calcRow('角度', '\u2220P' + (np - 2) + 'P' + (np - 1) + 'P' + np,
-                angleAt(p1, p2, p3).toFixed(2) + '\u00B0');
-            calcRow('边长', 'P' + (np - 1) + 'P' + (np - 2) + ' ' + fmtNum(vecLen(p2, p1)) +
-                '   P' + (np - 1) + 'P' + np + ' ' + fmtNum(vecLen(p2, p3)), '', true);
+            var edges = [];
+            if (np >= 3)
+            {
+                edges.push({ name: 'P' + (np - 2) + 'P' + (np - 1),
+                    value: padL(fmtNum(vecLen(points[np - 3].pos, a)), 10) });
+            }
+            edges.push({ name: 'P' + (np - 1) + 'P' + np,
+                value: padL(fmtNum(vecLen(a, b)), 10), recent: true });
+            calcEdgeRow(edges);
+            calcRow('\u0394', vecStr([b[0] - a[0], b[1] - a[1], b[2] - a[2]], 3), '', true);
+            if (np >= 3)
+            {
+                calcRow('角度', '\u2220P' + (np - 2) + 'P' + (np - 1) + 'P' + np,
+                    angleAt(points[np - 3].pos, a, b).toFixed(2) + '\u00B0');
+            }
         }
     }
 
@@ -6620,7 +6673,7 @@
         {
             dropHint.textContent = single
                 ? '拖拽Mesh或点云到窗口任意位置'
-                : '拖拽 Mesh或点云左侧右侧';
+                : '拖拽Mesh或点云左侧右侧';
         }
 
         $('btn-single').textContent = single ? '双窗' : '单窗';
@@ -7544,6 +7597,42 @@
             }
             head.addEventListener('pointerup', endDrag);
             head.addEventListener('pointercancel', endDrag);
+        }
+
+        /* 拾取窗缩放：右下角 .pk-resize 为柄，按指针对角拖拽改 width/height，
+         * 钳制在 CSS min/max 之内；松开后位置随 resize 更新（列表内部滚动不变）。 */
+        var grip = $('pick-resize');
+        var rg = null;
+        if (grip && bar)
+        {
+            grip.addEventListener('pointerdown', function (e)
+            {
+                var r = bar.getBoundingClientRect();
+                rg = { x: e.clientX, y: e.clientY, w: r.width, h: r.height };
+                if (grip.setPointerCapture) { try { grip.setPointerCapture(e.pointerId); } catch (e2) { } }
+                grip.classList.add('dragging');
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            grip.addEventListener('pointermove', function (e)
+            {
+                if (!rg) { return; }
+                var maxW = 660, maxH = (bar.parentElement ? bar.parentElement.clientHeight * 0.92 : 800);
+                var w = Math.max(262, Math.min(maxW, rg.w + (e.clientX - rg.x)));
+                var h = Math.max(190, Math.min(maxH, rg.h + (e.clientY - rg.y)));
+                bar.style.width = w + 'px';
+                bar.style.height = h + 'px';
+                var list = $('pick-list'); if (list) { list.scrollTop = list.scrollHeight; }
+                if (app && app.renderHudNow) { app.renderHudNow(); }
+            });
+            function endResize()
+            {
+                if (!rg) { return; }
+                rg = null;
+                grip.classList.remove('dragging');
+            }
+            grip.addEventListener('pointerup', endResize);
+            grip.addEventListener('pointercancel', endResize);
         }
     }
 
