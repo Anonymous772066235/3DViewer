@@ -3312,7 +3312,7 @@
                 layer.showWire = !!this.urlWire;
                 layer.showVerts = !!this.urlVerts;
                 layer.showNormals = !!this.urlNormals;
-                if (this.urlShade >= 0)
+                if (this.urlShade === 1 || this.urlShade === 2)
                 {
                     layer.shadeMode = this.urlShade;
                 }
@@ -3323,7 +3323,8 @@
             }
             else if (layer.kind === 'points')
             {
-                if (this.urlPointColor >= 0)
+                if (this.urlPointColor === 0 || this.urlPointColor === 1 ||
+                    this.urlPointColor === 2 || this.urlPointColor === 5)
                 {
                     layer.pointColorMode = this.urlPointColor;
                 }
@@ -3354,7 +3355,7 @@
                 self._dbgFired = true;
                 self.selectLayer(layer.id);
                 var pcmv = (global.MV.config || {}).pcm;
-                if (typeof pcmv === 'number' && pcmv >= 0)
+                if (pcmv === 0 || pcmv === 1 || pcmv === 2 || pcmv === 5)
                 {
                     layer.pointColorMode = pcmv;
                 }
@@ -5542,6 +5543,7 @@
         else { document.documentElement.setAttribute('data-pal', pal); }
         try { global.localStorage.setItem('viewer3d.pal', pal); } catch (e) { /* ignore */ }
         var sel = document.getElementById('opt-pal'); if (sel) { sel.value = pal; }
+        if (global.MV.ui && global.MV.ui.syncSegmented) { global.MV.ui.syncSegmented(); }
         this.setTheme(this.settings.themeLight);
     };
 

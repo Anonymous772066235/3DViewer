@@ -294,20 +294,105 @@
         return true;
     }
 
-    function insidePoly(px, py, pts)
+    function cross2(ax, ay, bx, by, cx, cy)
     {
-        var inside = false;
-        for (var i = 0, j = pts.length - 1; i < pts.length; j = i++)
+        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    }
+
+    /* 相邻重复点会让耳切产生退化三角形，闭合点也一并去掉 */
+    function cleanPolyPoints(pts)
+    {
+        var out = [];
+        for (var i = 0; i < pts.length; i++)
         {
-            var xi = pts[i].x, yi = pts[i].y;
-            var xj = pts[j].x, yj = pts[j].y;
-            if (((yi > py) !== (yj > py)) &&
-                (px < (xj - xi) * (py - yi) / (yj - yi) + xi))
+            var p = pts[i];
+            var last = out[out.length - 1];
+            if (last && Math.abs(last.x - p.x) < 0.5 && Math.abs(last.y - p.y) < 0.5)
             {
-                inside = !inside;
+                continue;
+            }
+            out.push(p);
+        }
+        if (out.length > 1)
+        {
+            var first = out[0];
+            var end = out[out.length - 1];
+            if (Math.abs(first.x - end.x) < 0.5 && Math.abs(first.y - end.y) < 0.5)
+            {
+                out.pop();
             }
         }
-        return inside;
+        return out;
+    }
+
+    function pointInTri(px, py, a, b, c)
+    {
+        var EPS = 1e-6;
+        var c1 = cross2(a.x, a.y, b.x, b.y, px, py);
+        var c2 = cross2(b.x, b.y, c.x, c.y, px, py);
+        var c3 = cross2(c.x, c.y, a.x, a.y, px, py);
+        var neg = c1 < -EPS || c2 < -EPS || c3 < -EPS;
+        var pos = c1 > EPS || c2 > EPS || c3 > EPS;
+        return !(neg && pos);
+    }
+
+    /* 简单多边形耳切三角化：凹多边形拆成多块凸三角形，
+     * 每块仍转成棱柱半空间，保持选区与相机状态无关。 */
+    function triangulatePoly(pts)
+    {
+        var p = cleanPolyPoints(pts);
+        var n = p.length;
+        if (n < 3) { return []; }
+
+        var area = 0;
+        for (var i = 0; i < n; i++)
+        {
+            var q = p[(i + 1) % n];
+            area += p[i].x * q.y - q.x * p[i].y;
+        }
+        var idx = [];
+        for (var k = 0; k < n; k++) { idx.push(k); }
+        if (area < 0) { idx.reverse(); }
+
+        var triangles = [];
+        var guard = n * n;
+        while (idx.length > 3 && guard-- > 0)
+        {
+            var cut = false;
+            var len = idx.length;
+            for (var e = 0; e < len; e++)
+            {
+                var ia = idx[(e - 1 + len) % len];
+                var ib = idx[e];
+                var ic = idx[(e + 1) % len];
+                var a = p[ia], b = p[ib], c = p[ic];
+                if (cross2(a.x, a.y, b.x, b.y, c.x, c.y) <= 1e-6) { continue; }
+
+                var occupied = false;
+                for (var j = 0; j < len; j++)
+                {
+                    var k2 = idx[j];
+                    if (k2 === ia || k2 === ib || k2 === ic) { continue; }
+                    if (pointInTri(p[k2].x, p[k2].y, a, b, c))
+                    {
+                        occupied = true;
+                        break;
+                    }
+                }
+                if (occupied) { continue; }
+
+                triangles.push([a, b, c]);
+                idx.splice(e, 1);
+                cut = true;
+                break;
+            }
+            if (!cut) { break; }
+        }
+        if (idx.length === 3)
+        {
+            triangles.push([p[idx[0]], p[idx[1]], p[idx[2]]]);
+        }
+        return triangles;
     }
 
     /* 选择区域（CSS px）→ 统一为点数组 */
@@ -321,13 +406,13 @@
         }
         if (mode === 'poly' && poly.length >= 3)
         {
-            return poly.slice();
+            return cleanPolyPoints(poly);
         }
         return null;
     }
 
-    /* 选择多边形 → 过视点的棱柱平面（内侧 = dot(n,p) <= d） */
-    function prismPlanes(sel, dev, mvp)
+    /* 三角形 → 过视点的棱柱平面（内侧 = dot(n,p) <= d） */
+    function prismPlanes(tri)
     {
         var V = global.MV.math.Vec3;
         var a = app();
@@ -351,22 +436,21 @@
             ]);
         }
 
-        var cx = 0, cy = 0;
-        for (var k = 0; k < sel.length; k++)
-        {
-            cx += sel[k].x;
-            cy += sel[k].y;
-        }
-        var center = dirOf({ x: cx / sel.length, y: cy / sel.length });
+        var center = dirOf({
+            x: (tri[0].x + tri[1].x + tri[2].x) / 3,
+            y: (tri[0].y + tri[1].y + tri[2].y) / 3
+        });
 
         var planes = [];
-        for (var i = 0; i < sel.length; i++)
+        for (var i = 0; i < 3; i++)
         {
-            var d0 = dirOf(sel[i]);
-            var d1 = dirOf(sel[(i + 1) % sel.length]);
-            var n = V.normalize(V.cross(d0, d1));
-            // 内侧判据为 dot(n,p) <= d，所以 n 必须指向多边形外侧：
-            // 与“中心方向”同向时取反
+            var d0 = dirOf(tri[i]);
+            var d1 = dirOf(tri[(i + 1) % 3]);
+            var raw = V.cross(d0, d1);
+            var len = Math.sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
+            if (len < 1e-9) { return null; }
+            var n = [raw[0] / len, raw[1] / len, raw[2] / len];
+            // 内侧判据为 dot(n,p) <= d，n 必须指向三角形外侧
             if (V.dot(n, center) > 0)
             {
                 n = [-n[0], -n[1], -n[2]];
@@ -374,6 +458,46 @@
             planes.push({ n: n, d: V.dot(n, eye) });
         }
         return planes;
+    }
+
+    /* 一次框选 → 若干凸块；每块是一组三角棱柱平面 */
+    function selectionPieces(sel)
+    {
+        var tris = triangulatePoly(sel);
+        var pieces = [];
+        for (var i = 0; i < tris.length; i++)
+        {
+            var planes = prismPlanes(tris[i]);
+            if (planes) { pieces.push(planes); }
+        }
+        return pieces;
+    }
+
+    function insidePlanes(x, y, z, planes)
+    {
+        for (var p = 0; p < planes.length; p++)
+        {
+            var nm = planes[p].n;
+            if (nm[0] * x + nm[1] * y + nm[2] * z > planes[p].d)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /* 多块选区取并集：任意一块三角形棱柱命中即算选中 */
+    function insideRegions(x, y, z, regions)
+    {
+        for (var r = 0; r < regions.length; r++)
+        {
+            var pieces = regions[r];
+            for (var k = 0; k < pieces.length; k++)
+            {
+                if (insidePlanes(x, y, z, pieces[k])) { return true; }
+            }
+        }
+        return false;
     }
 
     function bboxOf(pos)
@@ -402,9 +526,9 @@
      *   - 顶点数恒等于 面数 × 3，拓扑完全不变，不会产生新的交点顶点；
      *   - 代价是选区边界以三角形为粒度（边界处整片三角形归入某一侧）。
      *
-     * 判据：质心对所有平面都满足 n·v <= d 即视为落在选区内。
-     * 面片与选区判定所需的平面表示与点云拆分（splitPointsByPlanes）一致。 */
-    function splitMesh(layer, planes)
+     * regions 是一组框选块，每块含若干凸三角棱柱；质心命中任意一块即入选。
+     * 凹多边形已被拆成多块，因此不再受半平面交只能表示凸集的限制。 */
+    function splitMesh(layer, regions)
     {
         var d = layer.data;
         var pos = d.uniqVerts || d.positions;
@@ -412,7 +536,6 @@
         var tri = d.count || Math.floor(pos.length / 9);
         var segOut = [];
         var remOut = [];
-        var np = planes.length;
 
         for (var t = 0; t < tri; t++)
         {
@@ -426,16 +549,7 @@
             var cy = (pos[o0 + 1] + pos[o1 + 1] + pos[o2 + 1]) / 3;
             var cz = (pos[o0 + 2] + pos[o1 + 2] + pos[o2 + 2]) / 3;
 
-            var inside = true;
-            for (var p = 0; p < np; p++)
-            {
-                var nm = planes[p].n;
-                if (nm[0] * cx + nm[1] * cy + nm[2] * cz > planes[p].d)
-                {
-                    inside = false;
-                    break;
-                }
-            }
+            var inside = insideRegions(cx, cy, cz, regions);
 
             var dst = inside ? segOut : remOut;
             dst.push(pos[o0], pos[o0 + 1], pos[o0 + 2],
@@ -525,8 +639,8 @@
         return out;
     }
 
-    /* 按棱柱半空间分类点（与网格共用同一套平面，避免屏幕投影误差） */
-    function splitPointsByPlanes(layer, planes)
+    /* 按多块棱柱选区分类点（与网格共用同一套判定，避免屏幕投影误差） */
+    function splitPointsByRegions(layer, regions)
     {
         var d = layer.data;
         var pos = d.positions;
@@ -539,18 +653,7 @@
             var x = pos[i * 3];
             var y = pos[i * 3 + 1];
             var z = pos[i * 3 + 2];
-            var inside = true;
-
-            for (var p = 0; p < planes.length; p++)
-            {
-                var nm = planes[p].n;
-                if (nm[0] * x + nm[1] * y + nm[2] * z > planes[p].d)
-                {
-                    inside = false;
-                    break;
-                }
-            }
-            (inside ? segIdx : remIdx).push(i);
+            (insideRegions(x, y, z, regions) ? segIdx : remIdx).push(i);
         }
 
         return { seg: subPoints(d, segIdx), rem: subPoints(d, remIdx) };
@@ -581,20 +684,22 @@
             return;
         }
 
-        var vi = a.lastActiveView >= 0 ? a.lastActiveView : 0;
-        var v = a.views[vi];
-        var mvp = mvpOf(vi);
-        var dpr = a.dpr || 1;
+        var pieces = selectionPieces(sel);
+        if (!pieces.length)
+        {
+            say('选区太小或未完成');
+            return;
+        }
+        var regions = [pieces];
 
         var res;
-        var planes = prismPlanes(sel, null, mvp);
         if (layer.kind === 'mesh')
         {
-            res = splitMesh(layer, planes);
+            res = splitMesh(layer, regions);
         }
         else
         {
-            res = splitPointsByPlanes(layer, planes);
+            res = splitPointsByRegions(layer, regions);
         }
 
         if (!res.seg.positions.length)
@@ -607,7 +712,7 @@
             return;
         }
 
-        preview = { layer: layer, seg: res.seg, rem: res.rem, planes: [planes] };
+        preview = { layer: layer, seg: res.seg, rem: res.rem, regions: regions };
 
         // 点云：预览只用状态栏数字，不做 GPU 高亮（点云预览与属性状态易冲突）
         refreshPreviewVisual();
@@ -892,7 +997,7 @@
 
     function selectionCount()
     {
-        return preview && preview.planes ? preview.planes.length : 0;
+        return preview && preview.regions ? preview.regions.length : 0;
     }
 
     /* 「继续裁剪」：进入等待第二次框选的状态（不动当前选区） */
@@ -919,7 +1024,6 @@
     /* 真正追加：只对「剩余部分」再裁，天然不会重复 */
     function doAppend()
     {
-        var a = app();
         var sel = selPoints();
         if (!sel)
         {
@@ -929,15 +1033,20 @@
             return;
         }
 
-        var vi = a.lastActiveView >= 0 ? a.lastActiveView : 0;
-        var mvp = mvpOf(vi);
-        var planes = prismPlanes(sel, null, mvp);
+        var pieces = selectionPieces(sel);
+        if (!pieces.length)
+        {
+            say('选区太小或未完成');
+            pendingAppend = false;
+            syncButtons();
+            return;
+        }
 
         var pseudo = {
             kind: 'mesh',
             data: { positions: preview.rem.positions, format: preview.layer.data.format }
         };
-        var r = splitMesh(pseudo, planes);
+        var r = splitMesh(pseudo, [pieces]);
 
         pendingAppend = false;
 
@@ -950,25 +1059,25 @@
 
         preview.seg = concatMesh(preview.seg, r.seg);
         preview.rem = r.rem;
-        preview.planes.push(planes);
+        preview.regions.push(pieces);
 
         refreshPreviewVisual();
         clearShape();
         setOverlayInteractive(false);
         syncButtons();
         say('已追加：选区 ' + (preview.seg.positions.length / 9).toFixed(0) +
-            ' 面（' + preview.planes.length + ' 块）');
+            ' 面（' + preview.regions.length + ' 块）');
     }
 
-    /* 撤销一步：弹出最后一个平面，从原始数据重放剩下的 */
+    /* 撤销一步：弹出最后一块选区，从原始数据重放剩下的 */
     function undoSelection()
     {
-        if (!preview || !preview.planes || !preview.planes.length)
+        if (!preview || !preview.regions || !preview.regions.length)
         {
             return;
         }
 
-        preview.planes.pop();
+        preview.regions.pop();
         pendingAppend = false;
 
         var layer = preview.layer;
@@ -982,12 +1091,12 @@
             format: srcD.format
         };
 
-        for (var i = 0; i < preview.planes.length; i++)
+        for (var i = 0; i < preview.regions.length; i++)
         {
             var r = splitMesh({
                 kind: 'mesh',
                 data: { positions: rem.positions, format: layer.data.format }
-            }, preview.planes[i]);
+            }, [preview.regions[i]]);
             seg = seg ? concatMesh(seg, r.seg) : r.seg;
             rem = r.rem;
         }
@@ -1007,7 +1116,7 @@
         preview.rem = rem;
         refreshPreviewVisual();
         syncButtons();
-        say('已撤销一步，剩 ' + preview.planes.length + ' 块 · ' +
+        say('已撤销一步，剩 ' + preview.regions.length + ' 块 · ' +
             (seg.positions.length / 9).toFixed(0) + ' 面');
     }
 

@@ -86,6 +86,7 @@
         '    }',
         '    else',
         '    {',
+        '        // 无光照：仅作为法向模式的背面专用色（用户可选模式只剩光照/法向）',
         '        base = vc;',
         '    }',
         '    fragColor = vec4(base, col.a);',
@@ -115,11 +116,6 @@
         'uniform float uSCMax;',
         'out vec3 vColor;',
         'out float vOut;',
-        'vec3 hsv2rgb(vec3 c)',
-        '{',
-        '    vec3 rgb = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);',
-        '    return c.z * mix(vec3(1.0), rgb, c.y);',
-        '}',
         'uniform int uRamp;',
         'vec3 rampJet(float t)',
         '{',
@@ -179,15 +175,6 @@
         '        vec3 nv = normalize(mat3(vp) * n);',
         '        float facing = dot(nv, normalize(-(vp * vec4(aPos, 1.0)).xyz));',
         '        c = (n * 0.5 + 0.5) * (0.05 + 0.95 * max(facing, 0.0));',
-        '    }',
-        '    else if (uColorMode == 3)',
-        '    {',
-        '        float h = fract(sin(aTag * 12.9898 + 4.1414) * 43758.5453);',
-        '        c = hsv2rgb(vec3(h, 0.62, 0.98));',
-        '    }',
-        '    else if (uColorMode == 4)',
-        '    {',
-        '        c = aCol;',
         '    }',
         '    else if (uColorMode == 5)',
         '    {',
@@ -2146,9 +2133,8 @@
 
         var mode = layer.pointColorMode || 0;
         if (mode === 2 && !layer.data.normals) { mode = 0; }
-        if (mode === 3 && !layer.data.tags) { mode = 0; }
-        if (mode === 4 && !layer.data.colors) { mode = 0; }
         if (mode === 5 && !(layer.data.scalars && layer.data.scalars.length && g.sfVao)) { mode = 0; }
+        if (mode !== 0 && mode !== 1 && mode !== 2 && mode !== 5) { mode = 0; }
 
         var vao = g.vao;
         var sfMin = 0;

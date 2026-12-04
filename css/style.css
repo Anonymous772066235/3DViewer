@@ -4292,3 +4292,237 @@ html[data-pal="blueprint"] .pick-mark.pick.active{--mark-c:#f2701f;--mark-halo:r
 html[data-pal="blueprint"] .pick-mark.pick.idle{--mark-c:#5b7fa6;--mark-halo:rgba(91, 127, 166, 0.14)}
 
 #opt-pal:focus{border-color:var(--accent);outline:none}
+
+/* ---------- 侧栏选项：统一为 chip / segmented / slider 三种控件 ---------- */
+:root {
+    --pane-label-w: 72px;
+    --pane-value-w: 56px;
+    --pane-gap: 8px;
+    --pane-chip-h: 24px;
+    --pane-chip-w: 94px;
+    --pane-ctl-w: calc(var(--pane-chip-w) * 2 + 6px);
+}
+
+#props .prop-row,
+.viewcfg .row {
+    display: grid;
+    grid-template-columns: var(--pane-label-w) minmax(0, 1fr) var(--pane-value-w);
+    align-items: center;
+    gap: var(--pane-gap);
+    min-height: 26px;
+    padding: 2px 0;
+    flex-wrap: nowrap;
+}
+
+#props .prop-row > label:first-child,
+.viewcfg .row > .k {
+    width: auto;
+    min-width: 0;
+    max-width: var(--pane-label-w);
+    flex: none;
+    margin: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#props .prop-row.col,
+.viewcfg .row.col {
+    display: block;
+}
+
+#props .prop-row > input[type="range"],
+.viewcfg .row > input[type="range"] {
+    width: 100%;
+    min-width: 0;
+}
+
+#props .prop-row > .val,
+.viewcfg .row > .val {
+    width: 100%;
+    min-width: 0;
+    text-align: right;
+}
+
+#p-pointsize,
+#opt-bg,
+#props input[type="number"],
+.viewcfg input[type="number"] {
+    width: 100%;
+    min-width: 0;
+}
+
+.pane-hint {
+    color: var(--dim);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.mirror-select {
+    display: none !important;
+}
+
+.opt-chip {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    width: var(--pane-chip-w);
+    min-height: var(--pane-chip-h);
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    background: var(--bg-soft);
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    user-select: none;
+}
+
+.opt-chip:hover {
+    border-color: var(--divider-strong);
+    color: var(--text);
+}
+
+.opt-chip .chip-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-align: center;
+    text-overflow: ellipsis;
+}
+
+/* 快捷键绝对定位：不参与文字居中，也不撑大按钮 */
+.opt-chip .kbd {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    margin: 0;
+    transform: translateY(-50%);
+}
+
+.opt-chip input {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.opt-chip:has(input:checked),
+.opt-chip.active {
+    border-color: var(--accent);
+    color: var(--accent-hi);
+    background: var(--accent-soft);
+    font-weight: 600;
+}
+
+.chip-grid {
+    display: grid;
+    grid-template-columns: repeat(2, var(--pane-chip-w));
+    width: var(--pane-ctl-w);
+    gap: 6px;
+    min-width: 0;
+}
+
+/* 两个以上选项统一为等分滑框，不再出现长短不一的独立按钮 */
+.segmented {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(48px, auto);
+    width: max-content;
+    max-width: var(--pane-ctl-w);
+    justify-self: start;
+    min-width: 0;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--bg-soft);
+}
+
+.segmented button,
+.segmented .opt-chip {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: var(--pane-chip-h);
+    max-width: none;
+    padding: 0 6px;
+    border: 0;
+    border-right: 1px solid var(--line);
+    border-radius: 0;
+    background: transparent;
+    color: var(--text-2);
+    font-size: 11px;
+    line-height: 1;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.segmented > :last-child {
+    border-right: 0;
+}
+
+.segmented button:hover,
+.segmented .opt-chip:hover {
+    color: var(--text);
+}
+
+.segmented button.active,
+.segmented .opt-chip:has(input:checked) {
+    color: var(--accent-hi);
+    background: var(--accent-soft);
+    font-weight: 600;
+}
+
+.span-rest {
+    grid-column: 2 / -1;
+    min-width: 0;
+}
+
+.inline-field {
+    display: flex;
+    align-items: center;
+    width: var(--pane-ctl-w);
+    gap: 8px;
+    min-width: 0;
+}
+
+.inline-field input[type="range"] {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.viewcfg .row.chk2 {
+    display: grid;
+    grid-template-columns: var(--pane-label-w) minmax(0, 1fr);
+}
+
+.viewcfg .row.chk2 .chip-grid,
+.viewcfg .btn-group,
+.segmented.span-rest {
+    grid-column: 2 / -1;
+}
+
+.viewcfg .btn-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: var(--pane-ctl-w);
+    gap: 6px;
+}
+
+/* 渐进显示：开关关闭时隐藏对应数值控件 */
+#props .prop-group:has(#p-normals:not(:checked)) #row-normallen,
+#props .prop-group:has(#p-points-normals:not(:checked)) #row-pointnormallen {
+    display: none;
+}
+
+#row-ghost:has(#opt-ghost:not(:checked)) #ghost-mode {
+    display: none;
+}

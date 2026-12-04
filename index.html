@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.6" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.6" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.6" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.6" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.6" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.6" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.7" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.7" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.7" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.7" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.7" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.7" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -173,7 +173,12 @@
                         </div>
                         <div class="prop-row" data-prop="base">
                             <label>归属</label>
-                            <select id="p-slot">
+                            <div class="segmented span-rest" data-for="p-slot">
+                                <button type="button" data-value="A">左侧</button>
+                                <button type="button" data-value="B">右侧</button>
+                                <button type="button" data-value="S">公共</button>
+                            </div>
+                            <select id="p-slot" class="mirror-select">
                                 <option value="A">左侧 (A)</option>
                                 <option value="B">右侧 (B)</option>
                                 <option value="S">公共 (S)</option>
@@ -221,8 +226,8 @@
                         </div>
                         <div class="prop-row" data-prop="base">
                             <label>不透明度</label>
-                            <input type="range" id="p-opacity" min="0.05" max="1" step="0.01" />
-                            <span class="val" id="p-opacity-val">1.00</span>
+                            <span class="pane-hint" title="步长 0.05">0.05–1.00</span>
+                            <input type="number" id="p-opacity" min="0.05" max="1" step="0.05" />
                         </div>
 
                         <div id="color-pop" class="color-pop hidden" data-pop="colors">
@@ -254,63 +259,76 @@
                         <div class="group-title">显示（网格）</div>
                         <div class="prop-row" data-prop="mesh">
                             <label>元素</label>
-                            <div class="chk-grid">
-                                <label><span>面片</span><input type="checkbox" id="p-faces" /></label>
-                                <label><span>线框 <i class="kbd">W</i></span><input type="checkbox" id="p-wire" /></label>
-                                <label><span>顶点 <i class="kbd">V</i></span><input type="checkbox" id="p-verts" /></label>
-                                <label title="只被一个三角形使用的边（开放边界）；封闭模型应无边界"><span>边界 <i class="kbd">B</i></span><input type="checkbox" id="p-boundary" /></label>
+                            <div class="chip-grid span-rest">
+                                <label class="opt-chip"><span class="chip-text">面片</span><input type="checkbox" id="p-faces" /></label>
+                                <label class="opt-chip"><span class="chip-text">线框</span><i class="kbd">W</i><input type="checkbox" id="p-wire" /></label>
+                                <label class="opt-chip"><span class="chip-text">顶点</span><i class="kbd">V</i><input type="checkbox" id="p-verts" /></label>
+                                <label class="opt-chip" title="只被一个三角形使用的边（开放边界）；封闭模型应无边界"><span class="chip-text">边界</span><i class="kbd">B</i><input type="checkbox" id="p-boundary" /></label>
                             </div>
                         </div>
                         <div class="prop-row" data-prop="mesh">
                             <label>顶点大小</label>
-                            <input type="range" id="p-vsize" min="1" max="16" step="0.5" title="与下方「点大小」同步：控制所有点（顶点/点云）的显示尺寸" />
-                            <span class="val" id="p-vsize-val">3</span>
+                            <span class="pane-hint" title="与下方「点大小」同步">1–16</span>
+                            <input type="number" id="p-vsize" min="1" max="16" step="0.5" />
                         </div>
-                        <div class="prop-row inline3" data-prop="mesh">
+                        <div class="prop-row" data-prop="mesh">
                             <label>面法向</label>
-                            <label class="inline"><span>显示 <i class="kbd">N</i></span><input type="checkbox" id="p-normals" /></label>
-                            <input type="range" id="p-normallen" min="0.1" max="6" step="0.1" title="法向长度（相对平均边长）" />
-                            <span class="val" id="p-normallen-val">1.0</span>
+                            <label class="opt-chip span-rest"><span class="chip-text">显示</span><i class="kbd">N</i><input type="checkbox" id="p-normals" /></label>
+                        </div>
+                        <div class="prop-row" id="row-normallen" data-prop="mesh">
+                            <label>法向长度</label>
+                            <span class="pane-hint" title="相对平均边长">0.1–6</span>
+                            <input type="number" id="p-normallen" min="0.1" max="6" step="0.1" />
                         </div>
                     </div>
 
                     <div class="prop-group">
                         <div class="group-title">显示（点云）</div>
-                        <div class="prop-row inline3" data-prop="points">
+                        <div class="prop-row" data-prop="points">
                             <label>法向</label>
-                            <label class="inline"><span>显示 <i class="kbd">N</i></span><input type="checkbox" id="p-points-normals" /></label>
-                            <button id="p-points-calc-normals" class="mini" title="计算点云法向">计算</button>
+                            <div class="inline-field span-rest">
+                                <label class="opt-chip"><span class="chip-text">显示</span><i class="kbd">N</i><input type="checkbox" id="p-points-normals" /></label>
+                                <button id="p-points-calc-normals" class="mini" title="计算点云法向">计算</button>
+                            </div>
                         </div>
-                        <div class="prop-row inline3" data-prop="points">
+                        <div class="prop-row" id="row-pointnormallen" data-prop="points">
                             <label>法向长度</label>
-                            <input type="range" id="p-points-normallen" min="0.1" max="6" step="0.1" title="法向长度（相对包围盒）" />
-                            <span class="val" id="p-points-normallen-val">1.0</span>
+                            <span class="pane-hint" title="相对包围盒">0.1–6</span>
+                            <input type="number" id="p-points-normallen" min="0.1" max="6" step="0.1" />
                         </div>
                     </div>
 
                     <div class="prop-group">
                         <div class="group-title">着色</div>
                         <div class="prop-row" data-prop="mesh">
-                            <label>模式</label>
-                            <select id="p-shade">
+                            <label>网格模式</label>
+                            <div class="segmented span-rest" data-for="p-shade">
+                                <button type="button" data-value="1">光照</button>
+                                <button type="button" data-value="2">法向</button>
+                            </div>
+                            <select id="p-shade" class="mirror-select">
                                 <option value="1">光照</option>
-                                <option value="0">纯色</option>
                                 <option value="2">法向</option>
                             </select>
                         </div>
                         <div class="prop-row" data-prop="points">
-                            <label>模式</label>
-                            <select id="p-pointcolor">
+                            <label>点云模式</label>
+                            <div class="segmented span-rest" data-for="p-pointcolor">
+                                <button type="button" data-value="0">单色</button>
+                                <button type="button" data-value="1">高度</button>
+                                <button type="button" data-value="2">法向</button>
+                                <button type="button" data-value="5">标量</button>
+                            </div>
+                            <select id="p-pointcolor" class="mirror-select">
                                 <option value="0">单色</option>
                                 <option value="1">高度</option>
                                 <option value="2">法向</option>
-                                <option value="3">标签</option>
-                                <option value="4">顶点</option>
                                 <option value="5">标量</option>
                             </select>
                         </div>
                         <div class="prop-row" data-prop="points">
                             <label>点大小</label>
+                            <span></span>
                             <input type="number" id="p-pointsize" min="1" max="24" step="0.5"
                                    value="3" title="数值框：悬停后滚轮增减，范围 1–24" />
                         </div>
@@ -329,7 +347,7 @@
                     <div class="prop-group">
                         <div class="group-title">
                             <span>标量场（点云）</span>
-                            <span id="sf-toggle-wrap" class="gt-toggle">显示<input type="checkbox" id="opt-sfbar" checked /></span>
+                            <label id="sf-toggle-wrap" class="opt-chip"><span class="chip-text">显示</span><input type="checkbox" id="opt-sfbar" checked /></label>
                         </div>
                         <div class="prop-row" id="row-sf">
                             <label>字段</label>
@@ -353,7 +371,13 @@
                         </div>
                         <div class="prop-row" id="row-sframp">
                             <label>色带</label>
-                            <select id="p-sframp">
+                            <div class="segmented span-rest" data-for="p-sframp">
+                                <button type="button" data-value="0">彩虹</button>
+                                <button type="button" data-value="1">蓝绿红</button>
+                                <button type="button" data-value="2">灰度</button>
+                                <button type="button" data-value="3">蓝白红</button>
+                            </div>
+                            <select id="p-sframp" class="mirror-select">
                                 <option value="0">蓝-青-绿-黄-红</option>
                                 <option value="1">蓝-绿-红</option>
                                 <option value="2">灰度</option>
@@ -367,7 +391,11 @@
                         </div>
                         <div class="prop-row" id="row-sfout">
                             <label>越界值</label>
-                            <select id="p-sfout" title="超出显示范围的点如何绘制">
+                            <div class="segmented span-rest" data-for="p-sfout" title="超出显示范围的点如何绘制">
+                                <button type="button" data-value="1">半透明灰</button>
+                                <button type="button" data-value="2">不显示</button>
+                            </div>
+                            <select id="p-sfout" class="mirror-select">
                                 <option value="1">半透明灰</option>
                                 <option value="2">不显示</option>
                             </select>
@@ -388,24 +416,20 @@
                     <div class="cfg-group">
                         <div class="group-title">相机</div>
                         <div class="row" id="row-ghost">
-                            <span class="k">叠加对面模型</span>
-                            <div class="ctl">
-                                <input type="checkbox" id="opt-ghost" checked />
-                                <div class="seg">
-                                    <label><input type="radio" name="ghostmode" id="opt-ghost-trans" value="0" checked /> 透明</label>
-                                    <label><input type="radio" name="ghostmode" id="opt-ghost-solid" value="1" /> 实体</label>
-                                </div>
+                            <span class="k">叠加对面</span>
+                            <label class="opt-chip"><span class="chip-text">叠加</span><input type="checkbox" id="opt-ghost" checked /></label>
+                            <div class="segmented span-rest" id="ghost-mode">
+                                <label class="opt-chip"><input type="radio" name="ghostmode" id="opt-ghost-trans" value="0" checked /><span class="chip-text">透明</span></label>
+                                <label class="opt-chip"><input type="radio" name="ghostmode" id="opt-ghost-solid" value="1" /><span class="chip-text">实体</span></label>
                             </div>
                         </div>
                         <div class="row" id="row-sync">
-                            <span class="k">左右相机同步</span>
-                            <div class="ctl">
-                                <input type="checkbox" id="opt-sync" />
-                            </div>
+                            <span class="k">相机同步</span>
+                            <label class="opt-chip"><span class="chip-text">左右同步</span><input type="checkbox" id="opt-sync" /></label>
                         </div>
                         <div class="row">
                             <span class="k">旋转中心</span>
-                            <div class="btn-group">
+                            <div class="btn-group span-rest">
                                 <button id="btn-pick-center" class="mini" title="点击后在模型表面单击设为旋转中心（等价 Ctrl+左键）">重设</button>
                                 <button id="btn-reset-view" class="mini" title="恢复初始 45° 俯视（快捷键 0）">默认</button>
                             </div>
@@ -415,12 +439,18 @@
                     <div class="cfg-group">
                         <div class="group-title">显示</div>
                         <div class="row">
-                            <span class="k">主题切换</span>
-                            <button id="btn-theme" title="切换深色 / 浅色主题（快捷键 T）">浅色</button>
+                            <span class="k">主题</span>
+                            <button id="btn-theme" class="opt-chip" title="切换深色 / 浅色主题（快捷键 T）"><span class="chip-text">浅色</span></button>
                         </div>
                         <div class="row">
                             <span class="k">配色方案</span>
-                            <select id="opt-pal" title="界面配色方案（快捷键 Shift+T 轮换）">
+                            <div class="segmented span-rest" data-for="opt-pal" title="界面配色方案（快捷键 Shift+T 轮换）">
+                                <button type="button" data-value="default">晴日</button>
+                                <button type="button" data-value="emerald">翡翠</button>
+                                <button type="button" data-value="amber">琥珀</button>
+                                <button type="button" data-value="blueprint">蓝图</button>
+                            </div>
+                            <select id="opt-pal" class="mirror-select">
                                 <option value="default">晴日</option>
                                 <option value="emerald">翡翠</option>
                                 <option value="amber">琥珀</option>
@@ -428,11 +458,15 @@
                             </select>
                         </div>
                         <div class="row chk2">
-                            <label><span>地面网格 <i class="kbd">G</i></span><input type="checkbox" id="opt-grid" /></label>
-                            <label><span>坐标轴 <i class="kbd">A</i></span><input type="checkbox" id="opt-axes" checked /></label>
+                            <span class="k">辅助显示</span>
+                            <div class="chip-grid">
+                                <label class="opt-chip"><span class="chip-text">地面网格</span><i class="kbd">G</i><input type="checkbox" id="opt-grid" /></label>
+                                <label class="opt-chip"><span class="chip-text">坐标轴</span><i class="kbd">A</i><input type="checkbox" id="opt-axes" checked /></label>
+                            </div>
                         </div>
                         <div class="row">
                             <span class="k">背景</span>
+                            <span></span>
                             <input type="color" id="opt-bg" value="#141821" />
                         </div>
                     </div>
@@ -440,17 +474,18 @@
                     <div class="cfg-group">
                         <div class="group-title">光照</div>
                         <div class="row">
-                            <label class="wide"><span>跟随相机</span><input type="checkbox" id="opt-lightfollow" checked /></label>
+                            <span class="k">跟随相机</span>
+                            <label class="opt-chip span-rest"><span class="chip-text">光照跟随</span><input type="checkbox" id="opt-lightfollow" checked /></label>
                         </div>
                         <div class="row">
                             <span class="k">方位</span>
-                            <input type="range" id="opt-lightaz" min="0" max="360" step="1" value="45" />
-                            <span class="val" id="opt-lightaz-val">45°</span>
+                            <span class="pane-hint">角度 0–360</span>
+                            <input type="number" id="opt-lightaz" min="0" max="360" step="1" value="45" />
                         </div>
                         <div class="row">
                             <span class="k">俯仰</span>
-                            <input type="range" id="opt-lightel" min="-90" max="90" step="1" value="36" />
-                            <span class="val" id="opt-lightel-val">36°</span>
+                            <span class="pane-hint">角度 -90–90</span>
+                            <input type="number" id="opt-lightel" min="-90" max="90" step="1" value="36" />
                         </div>
                     </div>
                 </div>
@@ -841,14 +876,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.6"></script>
-    <script src="js/worker_io.js?v=1.0.5.6"></script>
-    <script src="js/algo.js?v=1.0.5.6"></script>
-    <script src="js/render.js?v=1.0.5.6"></script>
+    <script src="js/core.js?v=1.0.5.7"></script>
+    <script src="js/worker_io.js?v=1.0.5.7"></script>
+    <script src="js/algo.js?v=1.0.5.7"></script>
+    <script src="js/render.js?v=1.0.5.7"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.6"></script>
-    <script src="js/ui.js?v=1.0.5.6"></script>
-    <script src="js/app.js?v=1.0.5.6"></script>
+    <script src="js/optimize.js?v=1.0.5.7"></script>
+    <script src="js/ui.js?v=1.0.5.7"></script>
+    <script src="js/app.js?v=1.0.5.7"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

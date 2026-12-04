@@ -1476,15 +1476,13 @@
         $('p-vertcolor').value = rgbToHex(layer.vertColorRgb || [0.95, 0.95, 0.98]);
         $('p-boundarycolor').value = rgbToHex(layer.boundaryColorRgb || [1.0, 0.82, 0.29]);
         $('p-opacity').value = layer.opacity;
-        $('p-opacity-val').textContent = layer.opacity.toFixed(2);
 
         $('p-pointsize').value = layer.pointSize;
 
         var pcm = layer.pointColorMode;
         if (pcm === 2 && !layer.data.normals) { pcm = 0; }
-        if (pcm === 3 && !layer.data.tags) { pcm = 0; }
-        if (pcm === 4 && !layer.data.colors) { pcm = 0; }
         if (pcm === 5 && !(layer.data.scalars && layer.data.scalars.length)) { pcm = 0; }
+        if (pcm !== 0 && pcm !== 1 && pcm !== 2 && pcm !== 5) { pcm = 0; }
         $('p-pointcolor').value = String(pcm);
 
         // 标量场列表（CloudCompare 的 Scalar field）
@@ -1580,19 +1578,18 @@
 
         updateColorBar();
 
-        $('p-shade').value = String(layer.shadeMode);
+        var sm = layer.shadeMode;
+        if (sm !== 1 && sm !== 2) { sm = 1; }
+        $('p-shade').value = String(sm);
         $('p-faces').checked = !!layer.showFaces;
         $('p-wire').checked = !!layer.showWire;
         $('p-verts').checked = !!layer.showVerts;
         $('p-boundary').checked = !!layer.showBoundary;
         $('p-vsize').value = layer.pointSize;
-        $('p-vsize-val').textContent = String(layer.pointSize);
         $('p-normals').checked = !!layer.showNormals;
         $('p-normallen').value = layer.normalLen;
-        $('p-normallen-val').textContent = Number(layer.normalLen).toFixed(1);
         $('p-points-normals').checked = !!(layer.showNormals && layer.data && layer.data.normals);
         $('p-points-normallen').value = layer.normalLen;
-        $('p-points-normallen-val').textContent = Number(layer.normalLen).toFixed(1);
 
         var d = layer.data;
         var txt;
@@ -1668,6 +1665,7 @@
         $('p-path').title = pathText || '';
 
         if (pathRow) { pathRow.classList.toggle('show', !!pathText); }
+        syncSegmented();
     }
 
     /* ---------------- 属性面板：变换（累计 + 台账） ---------------- */
@@ -6700,6 +6698,7 @@
         bindTopbar();
         bindProps();
         bindViewOpts();
+        bindSegmented();
         bindMenus();
         bindRecent();
         bindSplitDrag();
@@ -7120,6 +7119,49 @@
         });
     }
 
+    /* 分段控件镜像隐藏 select：原有 change 逻辑与 id 全部保持不变 */
+    function syncSegmented()
+    {
+        var segs = document.querySelectorAll('.segmented[data-for]');
+        for (var i = 0; i < segs.length; i++)
+        {
+            var sel = document.getElementById(segs[i].getAttribute('data-for'));
+            if (!sel) { continue; }
+            var val = String(sel.value);
+            var btns = segs[i].querySelectorAll('button[data-value]');
+            for (var k = 0; k < btns.length; k++)
+            {
+                btns[k].classList.toggle('active', btns[k].getAttribute('data-value') === val);
+            }
+        }
+    }
+
+    function bindSegmented()
+    {
+        var segs = document.querySelectorAll('.segmented[data-for]');
+        for (var i = 0; i < segs.length; i++)
+        {
+            (function (seg)
+            {
+                var btns = seg.querySelectorAll('button[data-value]');
+                for (var k = 0; k < btns.length; k++)
+                {
+                    btns[k].addEventListener('click', function ()
+                    {
+                        var sel = document.getElementById(seg.getAttribute('data-for'));
+                        if (!sel) { return; }
+                        sel.value = this.getAttribute('data-value');
+                        var ev = document.createEvent('HTMLEvents');
+                        ev.initEvent('change', true, false);
+                        sel.dispatchEvent(ev);
+                        syncSegmented();
+                    });
+                }
+            })(segs[i]);
+        }
+        syncSegmented();
+    }
+
     /* ---- bindProps ---- */
     function bindProps()
     {
@@ -7249,7 +7291,6 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.opacity = parseFloat(this.value);
-            $('p-opacity-val').textContent = l.opacity.toFixed(2);
             app.markDirty();
         });
 
@@ -7399,7 +7440,6 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.pointSize = parseFloat(this.value);
-            $('p-vsize-val').textContent = String(l.pointSize);
             app.markDirty();
         });
 
@@ -7416,7 +7456,6 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.normalLen = parseFloat(this.value);
-            $('p-normallen-val').textContent = Number(l.normalLen).toFixed(1);
             app.markDirty();
         });
 
@@ -7452,7 +7491,6 @@
             var l = app.getSelected();
             if (!l || l.kind !== 'points') { return; }
             l.normalLen = parseFloat(this.value);
-            $('p-points-normallen-val').textContent = Number(l.normalLen).toFixed(1);
             app.markDirty();
         });
     }
@@ -7471,8 +7509,6 @@
         $('opt-lightfollow').checked = !!app.settings.lightFollow;
         $('opt-lightaz').value = Math.round((app.settings.lightAz || 0) * 180 / Math.PI);
         $('opt-lightel').value = Math.round((app.settings.lightEl || 0) * 180 / Math.PI);
-        if ($('opt-lightaz-val')) { $('opt-lightaz-val').textContent = $('opt-lightaz').value + '°'; }
-        if ($('opt-lightel-val')) { $('opt-lightel-val').textContent = $('opt-lightel').value + '°'; }
 
         $('opt-ghost').addEventListener('change', function ()
         {
@@ -8400,14 +8436,12 @@
         $('opt-lightaz').addEventListener('input', function ()
         {
             app.settings.lightAz = parseFloat(this.value) * Math.PI / 180;
-            $('opt-lightaz-val').textContent = this.value + '°';
             app.markDirty();
         });
 
         $('opt-lightel').addEventListener('input', function ()
         {
             app.settings.lightEl = parseFloat(this.value) * Math.PI / 180;
-            $('opt-lightel-val').textContent = this.value + '°';
             app.markDirty();
         });
 
@@ -8418,7 +8452,7 @@
             app.markDirty();
         });
 
-        /* 初始化时同步一次光照滑块禁用态 */
+        /* 初始化时同步一次光照数值框禁用态 */
         ['opt-lightaz', 'opt-lightel'].forEach(function (id)
         {
             var el = $(id);
@@ -8445,7 +8479,8 @@
         var btn = document.getElementById('btn-theme');
         if (btn)
         {
-            btn.textContent = light ? '深色' : '浅色';
+            var txt = btn.querySelector('.chip-text') || btn;
+            txt.textContent = light ? '深色' : '浅色';
         }
 
         /* HUD 是手绘的，CSS 切主题不会自动重画；显式整帧失效并立即刷新。 */
@@ -8727,6 +8762,7 @@
         refreshUI: refreshUI,
         forceRenderTree: forceRenderTree,
         renderProps: renderProps,
+        syncSegmented: syncSegmented,
         setProgress: setProgress,
         setInfo: setInfo,
         syncViewLock: syncViewLock,
