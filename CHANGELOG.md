@@ -2,17 +2,109 @@
 
 | 项 | 值 |
 | --- | --- |
-| 当前版本 | `1.0.5.7` |
-| 记录范围 | 2026-10-21（项目起点）→ 2026-12-04 |
+| 当前版本 | `1.0.5.8` |
+| 记录范围 | 2026-10-21（项目起点）→ 2026-12-05 |
 | 版本号规则 | 在 `git` 最新提交版本的基础上**末位 +1，逢十进一**；`index.html` 的 `?v=` 同步更新以强制刷新缓存 |
 | 数据来源 | 文件创建/修改时间戳（实测）+ `index.html` 版本号 + 会话改动记录 |
 
-> **关于本文里的过程小节**：同一批未提交改动内的多次迭代（如 `v1.0.3.5` ~ `v1.0.5.4`）
-> 保留为过程小节，只为把"为什么改、改坏了什么、怎么修回来"的因果链记清楚；
-> **过程编号不写入 `index.html` 的 `?v=`**。对外版本以表头为准：`1.0.5.7`；
+> **关于本文里的过程小节**：同一批未提交改动内的多次迭代（如 `v1.0.3.5` ~ `v1.0.5.4`、
+> `v1.0.5.8` ~ `v1.0.5.13`）保留为过程小节，只为把"为什么改、改坏了什么、怎么修回来"的因果链记清楚；
+> **过程编号不写入 `index.html` 的 `?v=`**。对外版本以表头为准：`1.0.5.8`（git HEAD `1.0.5.7` +1）；
 > 下文历史小节保留当时的过程编号，不随表头改写。
 
 > **可信度说明**：`2026-10-21` ~ `2026-10-22` 上午没有逐条记录，只保留由现存代码反推的「基线能力」（文中标注 *基线*）。`2026-10-22` 下午起为逐条实测记录。
+
+---
+
+## 1.0.5.8：拾取 Worker 化与截图 DOM 栅格化（2026-12-05）
+
+本次对外版本按 git HEAD `1.0.5.7` 末位 +1 定为 `1.0.5.8`。以下 `1.0.5.8` ~ `1.0.5.13` 小节均为同批未提交改动的过程记录。
+
+- 拾取求交迁移到 `algo.js` + `worker_algo.js`，原交互层 `algo.js` 收敛进 `app.js`，algo 相关最终保留 `algo.js`（纯算法）与 `worker_algo.js`（Worker 协议）两个 JS。
+- 裁剪重计算接入 `worker_algo.js`：预览、追加、撤销的网格/点云拆分优先在 Worker 中完成，`file://` 或 Worker 失败回退主线程；`app.js` 保留交互与状态，`ui.js` 保留控件与选区 DOM。
+- 修复点云无法显示：`POINT_VS` 的 `aCol` 被实际使用，补齐 `uColorMode==4` 顶点色分支；所有 `-1` 属性位置跳过 `enable/disable/pointer/vertexAttrib` 调用，避免 GL 错误回滚 GPU 上传；裁剪拆分保留 `colors`。
+- 拾取标签先后尝试 HUD 直绘、分层与 op 压缩；最终确认正常显示应由 DOM 负责，避免 HUD 影响旋转帧率。
+- 截图改为 DOM 覆盖层原生栅格化 + WebGL 合成，移除 HUD Canvas 与全部 HUD 调度/快照/绘制逻辑。
+- 保留 DOM 标签与比例尺更新，正常显示不走 Canvas；截图与屏幕 DOM 对比 `diff=764`、`max=23`。
+- 左栏「图层属性 / 视图设置 / 数据对齐」重排为统一弹性栅格：标签列固定、控件区随侧栏宽度等比拉伸，按钮组、分段控件、输入和滑动框同步伸缩；312px 与 500px 两档实测横向溢出 0。
+- 三个页面的原生滚动条隐藏，改在侧栏分割线上显示自绘滚动滑块，可拖动，并随 Tab 切换、面板高度和内容变化自动更新。
+- 修复分割线滚动滑块与侧栏左右拖宽冲突：轨道不再抢事件，滑块上按拖动方向区分横向调宽与纵向滚动。
+- `js/algo_core.js` 更名为 `js/algo.js`，`index.html`、三个 Worker、文档与注释同步更新。
+- `index.html` 全部 `?v=` 统一为 `1.0.5.8`。
+
+---
+
+## 过程 1.0.5.13：DOM 原生栅格化截图并清理 HUD（2026-12-05）
+
+截图不再依赖 HUD Canvas：
+
+- `js/app.js`：新增 DOM 覆盖层栅格化，递归内联 computed style、物化伪元素、替换 canvas 为位图，SVG `foreignObject` 栅格化后与 WebGL 合成。
+- `index.html` / `css/style.css`：移除 `#hud` / `#hud-low` / `#hud-high` 及 `hud-mode` 样式。
+- `js/app.js`：删除 HUD 绘制、快照、MutationObserver、调度与状态代码约 70KB。
+- `js/ui.js` / `js/app.js`：删除所有 `scheduleHud` / `renderHudNow` / `invalidateHud` 调用，保留 DOM 标签与比例尺更新。
+- 截图与屏幕 DOM 对比：`diff=764`、`max=23`，剩余差异只在 axis-cube canvas 重采样边缘。
+- `index.html` 全部 `?v=` 同步 `1.0.5.13`。
+
+---
+
+## 过程 1.0.5.12：HUD 改为截图专用（2026-12-05）
+
+正常显示改回真实 DOM 覆盖层，HUD Canvas 默认隐藏、每帧不绘制：
+
+- `js/app.js`：新增 `_hudCaptureOnly`，`renderHudNow()` 仅截图时接受 `force` 并全量绘制；`scheduleHud()` 在正常显示下 no-op。
+- `js/app.js`：`initHud()` 不再进入 `hud-mode`，不注册 DOM/Resize/visibility 观察器。
+- `js/ui.js`、`js/app.js`：恢复标签与比例尺的 DOM 更新，同时保留截图 HUD 所需状态。
+- `js/app.js`：截图前强制刷新 WebGL/DOM，再临时冻结过渡、生成三层 HUD，合成 WebGL + HUD + 背景色输出。
+- 截图与 DOM 仍有约 1.3% 像素差异，集中在 Canvas 与 DOM 的字体光栅化/字重边缘；未声称完全复刻。
+- `index.html` 全部 `?v=` 同步 `1.0.5.12`。
+
+---
+
+## 过程 1.0.5.11：HUD 分层与标签 op 压缩（2026-12-05）
+
+为降低多标签旋转时的 HUD 开销：
+
+- 新增 `#hud-low` / `#hud-high`，将 HUD 拆成低静态层、动态层、高静态层；静态层无变化时不重绘。
+- 一个标签的 4 条 HUD op 合成 1 条 label op，内部按阴影、批量 backdrop、标签本体三阶段绘制。
+- 像素基准截图逐像素对比 `diff=0`。
+- 200 标签下 HUD 平均耗时约 13.7ms，仍未达到“完全不影响帧率”，需继续评估 OffscreenCanvas/Worker 或放宽视觉约束。
+- `index.html` 全部 `?v=` 同步 `1.0.5.11`。
+
+---
+
+## 过程 1.0.5.10：拾取标签 HUD 直绘（2026-12-04）
+
+拾取标签此前每帧写 DOM，再由 MutationObserver 触发 HUD 快照与重绘。本次把标签从 DOM 更新链路移除：
+
+- `js/ui.js`：`paintMarks()` 只产出投影状态，不再写 `style.left/top/class/textContent`。
+- `js/app.js`：新增标签样式模板缓存与 HUD 直绘指令，按主题/palette 缓存 computed style，按 1/64 px 对齐；`#tool-marks` / `#pick-marks` 不再参与 `hudCollect()` DOM 遍历。
+- 视觉基准截图逐像素对比 `diff=0`；旋转 82 帧平均 9ms、无 long task。
+- `index.html` 全部 `?v=` 同步 `1.0.5.10`，避免浏览器继续使用旧缓存。
+
+---
+
+## 过程 1.0.5.9：algo 文件收敛为两个（2026-12-04）
+
+按「algo 相关只保留两个 JS」收拢结构：
+
+- **`js/algo.js`（删除）**：hooks、裁剪交互、拾取状态、Worker 桥接与 `MV.algo.*` 导出全部迁入 `js/app.js`；`MV.algo` 命名空间保留，调用点不变。
+- **`js/algo_core.js`**：继续作为唯一算法实现文件，供主线程、`worker_io.js`、`worker_align.js`、`worker_algo.js` 共用。
+- **`js/worker_algo.js`**：继续作为唯一拾取 Worker 协议层，不承载交互逻辑。
+- `index.html` 移除 `algo.js` 脚本，加载顺序改为 `core → algo_core → worker_io → render → optimize → ui → app`，全部 `?v=` 同步 `1.0.5.9`。
+- `scripts/check_theme.py` 的静态扫描列表同步移除已删除的 `algo.js`。
+
+---
+
+## 过程 1.0.5.8：拾取算法拆分与 Worker 化（2026-12-04）
+
+拾取求交此前在主线程同步执行，大网格首次点击还要现场建索引。本次把纯算法与主线程交互拆开：
+
+- **`js/algo_core.js`（新增）**：承接射线/三角形求交、网格 CSR 索引、3D DDA 候选遍历、点云射线管粗筛，以及原 `algo.js` 的 ICP / Super4PCS 纯算法。候选三角形按顶点 ID 代次戳去重，避免跨格重复求交。
+- **`js/algo.js`**：只保留 hooks、裁剪交互、`App.prototype` 拾取状态与参数组装；`rayPick` / `rayPickLayer` 改为 Promise 接口，小数据走同步快路径，`file://` / Worker 失败回退 `algo_core`。
+- **`js/worker_algo.js`（新增）**：常驻拾取 Worker，`initScene` 一次性接收并缓存图层快照，在后台建索引；`pick` 只收发射线参数与纯命中数据，不回传 `layer` 活对象。
+- **`js/worker_io.js` / `js/worker_align.js`**：改 import `algo_core.js`；`worker_io.js` 的重复 `buildPickGrid` 改为复用核心实现，不再开一次性拾取网格 Worker。
+- **`js/app.js` / `js/ui.js`**：单击选层、双击设中心、初始化取点、N-N 选点全部改为 Promise 兼容；锁定视角下拾取与配准语义不变。
+- `index.html` 加载 `algo_core.js` 并全部 `?v=` 同步 `1.0.5.8`。
 
 ---
 

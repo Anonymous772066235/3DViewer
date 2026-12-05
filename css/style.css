@@ -686,7 +686,7 @@ button.mini {
 
 #gl {
     display: block;
-    position: absolute;   /* 铺满 view-area，与 HUD canvas 对齐 */
+    position: absolute;   /* 铺满 view-area */
     left: 0;
     top: 0;
     width: 100%;
@@ -694,35 +694,12 @@ button.mini {
     cursor: grab;
 }
 
-/* HUD canvas：实时绘制所有视口覆盖层，DOM 元素视觉隐藏但保留交互 */
-#hud {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;    /* 不遮挡相机/面板交互 */
-    /* HUD 只负责手绘覆盖层：必须低于所有可见弹窗（菜单 40 / 面板 20 / modal 60）
-     * 和裁剪预览 SVG(5)，否则画布里画的分割线会压在载入菜单等弹窗上方。 */
-    z-index: 4;
-}
-/* hud-mode 下隐藏视口内 DOM 的视觉，但保留命中与真实 opacity 供 HUD 读取；
- * 不能用 opacity:0——通用绘制器读到的会是 0，整个 HUD 会画不出来。 */
-#view-area.hud-mode > :not(#gl):not(#hud):not(#seg-overlay) {
-    filter: opacity(0) !important;
-}
-/* HUD 是同步手绘副本；隐藏的 DOM 动画只会让快照读到过渡中间色。 */
-#view-area.hud-mode button,
-#view-area.hud-mode input,
-#view-area.hud-mode #split-line,
-#view-area.hud-mode .pick-mark,
-#view-area.hud-mode #pickbar,
-#view-area.hud-mode #sfbar,
-#view-area.hud-mode #progress,
-#view-area.hud-mode #help {
+/* 截图栅格化时冻结过渡，避免读到中间色。 */
+#view-area.domraster-capture * {
     transition: none !important;
+    animation: none !important;
 }
-/* 裁剪预览 SVG 必须可见（HUD 不绘制交互中的框选形状），保留 DOM 视觉 */
+/* 裁剪预览 SVG 始终由 DOM 显示 */
 #seg-overlay { opacity: 1 !important; }
 
 #gl.dragging {
@@ -2675,7 +2652,7 @@ button.danger,
     line-height: 16px;
 }
 
-/* HUD 按 computed style 画按钮文字，居中必须显式声明，不能靠 UA 默认值 */
+/* 按钮文字居中显式声明，避免依赖 UA 默认值 */
 #view-area button {
     text-align: center;
 }
@@ -3960,9 +3937,9 @@ button.primary:disabled {
 }
 
 /* ===== 视口右下角：比例尺 + 像素尺寸 =====
- * 由 App.updateScaleHud() 逐帧按 views[i].rect 定位，右下角对齐（translate 100%）。
+ * 由 App.updateViewportScale() 逐帧按 views[i].rect 定位，右下角对齐（translate 100%）。
  * pointer-events:none 保证不挡拾取与拖拽。 */
-.scale-hud {
+.viewport-scale {
     position: absolute;
     z-index: 6;
     pointer-events: none;
@@ -3979,10 +3956,10 @@ button.primary:disabled {
     white-space: nowrap;
 }
 
-.scale-hud.hidden { display: none; }
+.viewport-scale.hidden { display: none; }
 
 /* 刻度条：底边 + 两端竖钩 */
-.scale-hud .hud-bar {
+.viewport-scale .viewport-scale-bar {
     display: block;
     height: 6px;
     box-sizing: border-box;
@@ -3990,7 +3967,7 @@ button.primary:disabled {
     border-top: 0;
 }
 
-.scale-hud .hud-label { letter-spacing: 0.2px; }
+.viewport-scale .viewport-scale-label { letter-spacing: 0.2px; }
 
 /* 像素尺寸：独立放在视口**左下角**（比例尺仍在右下）。
  * 只在视口尺寸变化时出现，静止 3 秒淡出 —— 用 opacity 而不是 display:none，
@@ -4525,4 +4502,312 @@ html[data-pal="blueprint"] .pick-mark.pick.idle{--mark-c:#5b7fa6;--mark-halo:rgb
 
 #row-ghost:has(#opt-ghost:not(:checked)) #ghost-mode {
     display: none;
+}
+
+/* 左栏三页：统一弹性栅格，控件随侧栏宽度等比伸展 */
+:root {
+    --pane-label-w: 72px;
+    --pane-value-w: 66px;
+    --pane-gap: 8px;
+    --pane-chip-h: 24px;
+}
+
+#sidebar .props,
+#sidebar .viewcfg {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+}
+
+#props .prop-row,
+.viewcfg .row {
+    display: grid;
+    grid-template-columns: var(--pane-label-w) minmax(0, 1fr) var(--pane-value-w);
+    align-items: center;
+    gap: var(--pane-gap);
+    width: 100%;
+    min-height: 26px;
+    padding: 2px 0;
+}
+
+#props .prop-row > label:first-child,
+.viewcfg .row > .k {
+    width: var(--pane-label-w);
+    max-width: var(--pane-label-w);
+    min-width: 0;
+    margin: 0;
+    white-space: nowrap;
+}
+
+#props .prop-row.col,
+.viewcfg .row.col {
+    display: block;
+    width: 100%;
+}
+
+#props .prop-row > input[type="range"],
+.viewcfg .row > input[type="range"],
+#props .prop-row > .val,
+.viewcfg .row > .val,
+#props input[type="text"],
+#props select,
+.viewcfg input[type="text"],
+.viewcfg select,
+#props input[type="number"],
+.viewcfg input[type="number"],
+#props input[type="color"],
+.viewcfg input[type="color"],
+#p-pointsize,
+#opt-bg,
+#btn-colors,
+#props .prop-row > button.danger {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+}
+
+#props .prop-row > .val,
+.viewcfg .row > .val {
+    text-align: right;
+}
+
+#props .prop-row.range2 {
+    grid-template-columns: var(--pane-label-w) minmax(0, 1fr) minmax(0, 1fr) minmax(52px, 0.6fr);
+}
+
+#p-sfhist.sf-ruler,
+.prop-xform,
+.xform-ops {
+    width: 100%;
+    min-width: 0;
+}
+
+.span-rest {
+    grid-column: 2 / -1;
+    width: 100%;
+    min-width: 0;
+}
+
+#props .prop-row .opt-chip,
+.viewcfg .row .opt-chip {
+    width: 100%;
+    min-width: 0;
+}
+
+.chip-grid,
+.viewcfg .btn-group,
+.segmented,
+.inline-field {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+}
+
+.chip-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+}
+
+.segmented {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    justify-self: stretch;
+    width: 100%;
+    max-width: none;
+}
+
+.viewcfg .btn-group {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.inline-field {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 0.5fr);
+    gap: 6px;
+}
+
+.inline-field > * {
+    width: 100%;
+    min-width: 0;
+}
+
+/* 数据对齐：所有行与主控件同宽，按钮按可用宽度等分 */
+#xform.panel {
+    padding: 8px 12px 12px;
+}
+
+#xform .xform-side,
+#xform .xform-panes,
+#xform .xform-reg-row,
+#xform .xform-icp-checks,
+#xform .xform-icp-params,
+#xform .xform-actions,
+#xform .xform-reg-list,
+#xform .xform-tabs,
+#xform .xform-grid {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+}
+
+#xform .xform-reg-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) 24px 28px minmax(0, 1fr);
+    align-items: center;
+    gap: 6px;
+}
+
+#xform .xform-reg-row > span {
+    width: auto;
+}
+
+#xform .xform-reg-row > select,
+#xform .xform-reg-row > button.mini {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+}
+
+#xform .xform-icp-checks,
+#xform .xform-icp-params {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px 10px;
+}
+
+#xform .xform-icp-params .param {
+    display: grid;
+    grid-template-columns: 46px minmax(0, 1fr);
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+}
+
+#xform .xform-icp-params .param input {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    flex: initial;
+}
+
+#xform .xform-actions {
+    display: grid;
+    gap: 6px;
+}
+
+#xform .xform-actions-split {
+    grid-template-columns: minmax(0, 2.4fr) minmax(0, 1fr);
+}
+
+#xform .xform-reg-actions:not(.xform-actions-split) {
+    grid-template-columns: minmax(0, 1fr);
+}
+
+#xform .xform-actions-split .btn-edit {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+    flex: initial;
+}
+
+#xform .xform-actions-split button,
+#xform .xform-reg-actions button {
+    width: 100%;
+    min-width: 0;
+    padding-left: 6px;
+    padding-right: 6px;
+    flex: initial;
+}
+
+#xform .xform-tabs .xform-tab {
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+#xform .xform-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+}
+
+#xform .xform-grid input {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    flex: initial;
+}
+
+/* 三个页面的原生滚动条隐藏，改由分割线上的自绘滚动条承担 */
+#props,
+.viewcfg,
+#xform.panel {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+}
+
+#props::-webkit-scrollbar,
+.viewcfg::-webkit-scrollbar,
+#xform.panel::-webkit-scrollbar {
+    width: 0;
+    height: 0;
+    display: none;
+}
+
+#sidebar-resizer {
+    position: relative;
+}
+
+.pane-scrollbar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    height: 0;
+    z-index: 9;
+    /* 轨道不抢分割线的左右拖宽，只有滑块接收纵向滚动 */
+    pointer-events: none;
+}
+
+.pane-scrollbar.hidden {
+    display: none;
+}
+
+.pane-scroll-thumb {
+    position: absolute;
+    left: 1px;
+    right: 1px;
+    top: 0;
+    min-height: 24px;
+    border-radius: 3px;
+    background: var(--divider-strong);
+    box-shadow: 0 0 0 1px var(--pane);
+    opacity: .9;
+    pointer-events: auto;
+    cursor: grab;
+    transition: background .12s;
+}
+
+.pane-scrollbar.dragging .pane-scroll-thumb,
+.pane-scroll-thumb:hover {
+    background: var(--accent);
+    opacity: 1;
+}
+
+.pane-scrollbar.dragging .pane-scroll-thumb {
+    cursor: grabbing;
+}
+
+/* 待应用横幅内按钮也随宽度等分 */
+#xform .xform-pending {
+    width: 100%;
+    min-width: 0;
+}
+
+#xform .xform-pending .xp-btn {
+    flex: 0 0 auto;
+    min-width: 44px;
 }

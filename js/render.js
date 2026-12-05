@@ -176,6 +176,10 @@
         '        float facing = dot(nv, normalize(-(vp * vec4(aPos, 1.0)).xyz));',
         '        c = (n * 0.5 + 0.5) * (0.05 + 0.95 * max(facing, 0.0));',
         '    }',
+        '    else if (uColorMode == 4)',
+        '    {',
+        '        c = aCol;',
+        '    }',
         '    else if (uColorMode == 5)',
         '    {',
         '        if (aSF < uSFMin || aSF > uSFMax)',
@@ -942,24 +946,24 @@
                     gl.disableVertexAttribArray(R.pointA.aux);
                 }
 
-                if (tagBuf)
+                if (tagBuf && R.pointA.tag >= 0)
                 {
                     gl.bindBuffer(gl.ARRAY_BUFFER, tagBuf);
                     gl.enableVertexAttribArray(R.pointA.tag);
                     gl.vertexAttribPointer(R.pointA.tag, 1, gl.FLOAT, false, 0, 0);
                 }
-                else
+                else if (R.pointA.tag >= 0)
                 {
                     gl.disableVertexAttribArray(R.pointA.tag);
                 }
 
-                if (colBuf)
+                if (colBuf && R.pointA.col >= 0)
                 {
                     gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
                     gl.enableVertexAttribArray(R.pointA.col);
                     gl.vertexAttribPointer(R.pointA.col, 3, gl.FLOAT, false, 0, 0);
                 }
-                else
+                else if (R.pointA.col >= 0)
                 {
                     gl.disableVertexAttribArray(R.pointA.col);
                 }
@@ -2013,7 +2017,7 @@
             gl.uniform1i(this.pointU.uRamp, 0);
             gl.uniform1f(this.pointU.uAlpha, 0.95);
             gl.uniform1i(this.pointU.uRound, 0);
-            if (this.pointA.sf !== undefined)
+            if (this.pointA.sf >= 0)
             {
                 gl.disableVertexAttribArray(this.pointA.sf);
                 gl.vertexAttrib1f(this.pointA.sf, 0);
@@ -2133,8 +2137,9 @@
 
         var mode = layer.pointColorMode || 0;
         if (mode === 2 && !layer.data.normals) { mode = 0; }
+        if (mode === 4 && !(layer.data.colors && g.colBuffer)) { mode = 0; }
         if (mode === 5 && !(layer.data.scalars && layer.data.scalars.length && g.sfVao)) { mode = 0; }
-        if (mode !== 0 && mode !== 1 && mode !== 2 && mode !== 5) { mode = 0; }
+        if (mode !== 0 && mode !== 1 && mode !== 2 && mode !== 4 && mode !== 5) { mode = 0; }
 
         var vao = g.vao;
         var sfMin = 0;
@@ -2190,22 +2195,22 @@
 
         gl.bindVertexArray(vao);
 
-        if (!layer.data.normals)
+        if (!layer.data.normals && this.pointA.aux >= 0)
         {
             gl.disableVertexAttribArray(this.pointA.aux);
             gl.vertexAttrib3f(this.pointA.aux, 0, 0, 1);
         }
-        if (!layer.data.tags)
+        if (!layer.data.tags && this.pointA.tag >= 0)
         {
             gl.disableVertexAttribArray(this.pointA.tag);
             gl.vertexAttrib1f(this.pointA.tag, 0);
         }
-        if (!layer.data.colors)
+        if (!layer.data.colors && this.pointA.col >= 0)
         {
             gl.disableVertexAttribArray(this.pointA.col);
             gl.vertexAttrib3f(this.pointA.col, 1, 1, 1);
         }
-        if (mode !== 5)
+        if (mode !== 5 && this.pointA.sf >= 0)
         {
             gl.disableVertexAttribArray(this.pointA.sf);
             gl.vertexAttrib1f(this.pointA.sf, 0);
@@ -2928,7 +2933,6 @@ function installGizmoMethods()
             g.fillText(ax.label, tx, ty);
             g.restore();
         }
-        if (global.MV.app && global.MV.app.invalidateHud) { global.MV.app.invalidateHud(); }
     };
 
     App.prototype.hitAxisCube = function (ev)

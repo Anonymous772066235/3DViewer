@@ -1,7 +1,7 @@
 /* [L6·编排] app.js — 状态 / 图层 / 加载 / 输入分派 / 渲染循环
- * 依赖：全部下层（core / io / algo / render / ui）
- * 含：快捷键表（原 keys.js，L6 交互层）
- * 导出：MV.app
+ * 依赖：core / algo / io / render / ui
+ * 含：快捷键表、拾取/裁剪交互与 Worker 桥接（原 algo.js）
+ * 导出：MV.app / MV.algo
  */
 /* L6 | 快捷键：一张表 + 单一入口
  *
@@ -303,7 +303,6 @@
         var willOpen = el.classList.contains('hidden');
         el.classList.toggle('hidden', !willOpen);
         if (willOpen) { renderHelp(); }
-        if (global.MV.app && global.MV.app.scheduleHud) { global.MV.app.scheduleHud(); }
     }
 
     function renderHelp()
@@ -879,10 +878,10 @@
                     var fx = self.settings.singleView ? tries[ti][0] : (0.5 + tries[ti][0] * 0.5);
                     var x = r.left + r.width * fx;
                     var y = r.top + r.height * tries[ti][1];
-                    if (self.rayPick(x, y))
+                    Promise.resolve(self.rayPick(x, y)).then(function (hit)
                     {
-                        self.addPickPoint(x, y);
-                    }
+                        if (hit) { self.addPickPoint(x, y, hit); }
+                    });
                 }
             });
         }
@@ -917,9 +916,6 @@
         // 首次测量（此时可能尚未布局完成，ResizeObserver 首帧回调会再修正一次）
         this.resize();
 
-        // 视口 HUD：覆盖层 canvas 化，截图即合成 WebGL+HUD
-        if (this.initHud) { this.initHud(); this._hudReady = true; }
-
         // 左下角视角立方体：点击面切换视角
         this.cubeCanvas = document.getElementById('axis-cube');
         if (this.cubeCanvas)
@@ -947,14 +943,11 @@
                 y: (ev.clientY - r.top) * cv.height / Math.max(r.height, 1)
             };
             self.drawAxisCube();
-            /* HUD 模式下真实 canvas 被隐藏，hover 高亮必须同步到 HUD */
-            if (self.renderHudNow) { self.renderHudNow(); }
         });
         this.cubeCanvas.addEventListener('mouseleave', function ()
         {
             self.cubeHover = null;
             self.drawAxisCube();
-            if (self.renderHudNow) { self.renderHudNow(); }
         });
         }
 
@@ -1123,8 +1116,6 @@
                 this.renderFrame();
                 this.dirty = false;
             }
-            /* 视口尺寸变了 HUD 也要跟着重排（角标/比例尺/面板位置） */
-            if (this.scheduleHud) { this.scheduleHud(); }
         }
     };
 
@@ -1669,45 +1660,11 @@
         });
     };
 
-    /* 首次拾取前后台建 pickGrid：独立一次性 Worker，避免与导入预处理的
-     * onmessage 冲突。大网格拾取索引 O(三角形×覆盖格)，主线程建会卡。 */
+    /* 拾取索引由 worker_algo.js 常驻 Worker 在首次拾取时构建；
+     * 这里保留入口以兼容调用点，不再开一次性 Worker。 */
     App.prototype.schedulePickGrid = function (layer)
     {
-        var d = layer && layer.data;
-        if (!d || d.kind !== 'mesh' || !d.positions) { return; }
-        var tri = d.count || Math.floor(d.positions.length / 9);
-        if (tri < 4000 || !canUseWorker()) { return; }   // 小网格 / file:// 无 Worker：同步兜底
-        /* 200 万面以上预建要复制 100+ MiB 并后台扫全量面，和首帧渲染抢资源；
-         * 默认跳过，首次点选时走全量拾取。?pickgrid=1 可强制预建。 */
-        if (tri > 2000000 && !(global.MV.config && global.MV.config.pickgrid)) { return; }
-
-        var verts = d.uniqVerts || d.positions;
-        var triIdx = d.remap || null;
-        var copy = new Float32Array(verts);
-        var idxCopy = triIdx ? new Uint32Array(triIdx) : null;
-        var id = layer.id;
-        try
-        {
-            var v = (global.MV.config && global.MV.config.version) || '';
-            var W = new global.Worker('js/worker_io.js' + (v ? '?v=' + v : ''));
-            W.onmessage = function (ev)
-            {
-                var m = ev.data;
-                if (m && m.cmd === 'pickgrid' && m.layerId === id)
-                {
-                    layer._pickGridPending = m.grid;
-                }
-                W.terminate();                          // 一次性
-            };
-            W.onerror = function () { try { W.terminate(); } catch (e) { /* ignore */ } };
-            var tr = [copy.buffer];
-            if (idxCopy) { tr.push(idxCopy.buffer); }
-            W.postMessage({
-                id: id, cmd: 'pickgrid', layerId: id,
-                verts: copy, idx: idxCopy, triCount: tri, N: 8
-            }, tr);
-        }
-        catch (e) { /* 失败不影响拾取（走同步兜底） */ }
+        return;
     };
 
     App.prototype.createLayer = function (name, slot, data, key)
@@ -3518,1246 +3475,8 @@
         await new Promise(function (r) { setTimeout(r, 0); });
     };
 
-    /* ============ 视口 HUD：DOM/CSS 单一事实源 ============
-     * 样式只从 computed style 读取一次并缓存；截图 = WebGL + HUD。 */
-    var HUD_BOX_KEYS = [
-        'opacity', 'backgroundColor', 'backgroundImage', 'boxShadow', 'backdropFilter',
-        'borderTopWidth', 'borderTopColor', 'borderTopStyle',
-        'borderRightWidth', 'borderRightColor', 'borderRightStyle',
-        'borderBottomWidth', 'borderBottomColor', 'borderBottomStyle',
-        'borderLeftWidth', 'borderLeftColor', 'borderLeftStyle',
-        'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'
-    ];
-    var HUD_STYLE_KEYS = HUD_BOX_KEYS.concat([
-        'display', 'visibility', 'overflowX', 'overflowY', 'zIndex',
-        'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
-        'color', 'fontStyle', 'fontVariant', 'fontWeight', 'fontSize', 'lineHeight', 'fontFamily',
-        'letterSpacing', 'textTransform', 'textAlign', 'textOverflow', 'whiteSpace', 'textShadow',
-        'alignItems'
-    ]);
-    var HUD_PSEUDO_KEYS = HUD_BOX_KEYS.concat([
-        'content', 'display', 'position', 'left', 'top', 'right', 'bottom', 'width', 'height',
-        'marginLeft', 'marginTop', 'color', 'fontStyle', 'fontVariant', 'fontWeight',
-        'fontSize', 'lineHeight', 'fontFamily', 'textAlign', 'textShadow'
-    ]);
-
-    function hudCssLen(v, base)
-    {
-        if (v === null || v === undefined) { return null; }
-        var s = String(v).trim();
-        if (!s || s === 'auto' || s === 'normal' || s === 'none') { return null; }
-        /* 伪元素常用 calc(100% + 3px)，旧拾取标记的圆点就靠它指回锚点。 */
-        var calc = /^calc\((.*)\)$/.exec(s);
-        if (calc)
-        {
-            var terms = calc[1].trim().match(/[+-]?[^+-]+/g) || [];
-            var total = 0, got = false;
-            for (var i = 0; i < terms.length; i++)
-            {
-                var t = terms[i].trim();
-                if (!t) { continue; }
-                var sign = 1;
-                if (t.charAt(0) === '+' || t.charAt(0) === '-')
-                {
-                    sign = t.charAt(0) === '-' ? -1 : 1;
-                    t = t.slice(1).trim();
-                }
-                var n = hudCssLen(t, base);
-                if (n === null) { return null; }
-                total += sign * n;
-                got = true;
-            }
-            return got ? total : null;
-        }
-        if (s.charAt(s.length - 1) === '%') { return parseFloat(s) * base / 100; }
-        var px = parseFloat(s);
-        return isFinite(px) ? px : null;
-    }
-
-    function hudSplitTop(str, sep)
-    {
-        var out = [], depth = 0, quote = '', start = 0;
-        var s = String(str || '');
-        for (var i = 0; i < s.length; i++)
-        {
-            var c = s.charAt(i);
-            if (quote) { if (c === quote) { quote = ''; } continue; }
-            if (c === '"' || c === "'") { quote = c; continue; }
-            if (c === '(') { depth++; }
-            else if (c === ')') { depth--; }
-            else if (c === sep && depth === 0) { out.push(s.slice(start, i).trim()); start = i + 1; }
-        }
-        out.push(s.slice(start).trim());
-        return out;
-    }
-
-    function hudTakeColor(str)
-    {
-        var s = String(str || '');
-        var m = /(rgba?\([^)]*\)|hsla?\([^)]*\)|#[0-9a-fA-F]{3,8})/.exec(s);
-        if (m) { return { color: m[0], rest: s.replace(m[0], ' ') }; }
-        m = /(?:^|\s)([a-zA-Z]+)(?=\s|$)/.exec(s);
-        if (m) { return { color: m[1], rest: s.replace(m[0], ' ') }; }
-        return { color: null, rest: s };
-    }
-
-    function hudParseBoxShadow(v)
-    {
-        if (!v || v === 'none') { return []; }
-        var out = [], parts = hudSplitTop(v, ',');
-        for (var i = 0; i < parts.length; i++)
-        {
-            var s = parts[i].trim();
-            if (!s) { continue; }
-            var inset = /\binset\b/.test(s);
-            s = s.replace(/\binset\b/g, ' ').trim();
-            var c = hudTakeColor(s);
-            s = c.rest;
-            var nums = [], m, re = /(-?(?:\d+\.?\d*|\.\d+))(?:px|%)?/g;
-            while ((m = re.exec(s))) { nums.push(parseFloat(m[1])); }
-            out.push({ color: c.color || 'rgba(0,0,0,.3)', x: nums[0] || 0, y: nums[1] || 0,
-                blur: nums[2] || 0, spread: nums[3] || 0, inset: inset });
-        }
-        return out;
-    }
-
-    function hudParseLinearGradient(v, r)
-    {
-        var m = /^linear-gradient\((.*)\)$/.exec(String(v || '').trim());
-        if (!m) { return null; }
-        var parts = hudSplitTop(m[1], ',');
-        var dir = parts.shift().trim();
-        var horizontal = /to (left|right)$/.test(dir) || /(^|\s)(90deg|270deg)$/.test(dir);
-        var reverse = /to (left|top)$/.test(dir) || /(^|\s)(270deg|0deg)$/.test(dir);
-        var len = horizontal ? r.w : r.h;
-        var a = horizontal ? r.x : r.y;
-        var b = horizontal ? r.x + r.w : r.y + r.h;
-        if (reverse) { var t = a; a = b; b = t; }
-        var stops = [];
-        for (var i = 0; i < parts.length; i++)
-        {
-            var c = hudTakeColor(parts[i]);
-            if (!c.color) { continue; }
-            var pm = /(-?(?:\d+\.?\d*|\.\d+))(px|%)?/.exec(c.rest);
-            var pos = null;
-            if (pm) { pos = pm[2] === '%' ? parseFloat(pm[1]) * len / 100 : parseFloat(pm[1]); }
-            /* 没写位置的比例 stops 按 CSS 规则分布：之前一律压到 prev，
-             * 多 stop 渐变全部挤在 0 —— 画出来是纯色，进度条渐变就这么丢的 */
-            stops.push({ color: c.color, at: isFinite(pos) && pos !== null ?
-                (len > 0 ? pos / len : 0) : null });
-        }
-        if (stops.length < 2) { return null; }
-        /* 补齐缺省位置：首缺省=0，尾缺省=1，中间在相邻显式 stop 间均匀分布 */
-        var nS = stops.length, si;
-        var firstX = -1, lastX = -1;
-        for (si = 0; si < nS; si++)
-        {
-            if (stops[si].at !== null)
-            {
-                if (firstX < 0) { firstX = si; }
-                lastX = si;
-            }
-        }
-        if (firstX < 0)
-        {
-            for (si = 0; si < nS; si++) { stops[si].at = si / (nS - 1); }
-        }
-        else
-        {
-            for (si = 0; si < firstX; si++) { stops[si].at = 0; }
-            for (si = nS - 1; si > lastX; si--) { stops[si].at = 1; }
-            var anchor = firstX;
-            for (si = firstX + 1; si <= lastX; si++)
-            {
-                if (stops[si].at !== null)
-                {
-                    var span = si - anchor;
-                    for (var k2 = 1; k2 < span; k2++)
-                    {
-                        stops[anchor + k2].at = stops[anchor].at +
-                            (stops[si].at - stops[anchor].at) * k2 / span;
-                    }
-                    anchor = si;
-                }
-            }
-        }
-        return { x0: horizontal ? a : r.x, y0: horizontal ? r.y : a,
-            x1: horizontal ? b : r.x, y1: horizontal ? r.y : b, stops: stops };
-    }
-
-    function hudSnapStyle(cs, keys)
-    {
-        var s = {};
-        for (var i = 0; i < keys.length; i++) { s[keys[i]] = cs[keys[i]] || ''; }
-        return s;
-    }
-
-    function hudOwnText(el)
-    {
-        var text = '';
-        for (var i = 0; i < el.childNodes.length; i++)
-        {
-            var n = el.childNodes[i];
-            if (n.nodeType === 3) { text += n.nodeValue; }
-        }
-        return text.trim();
-    }
-
-    function hudHasPaint(s, text)
-    {
-        if (text) { return true; }
-        if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
-            s.backgroundColor !== 'transparent') { return true; }
-        if (s.backgroundImage && s.backgroundImage !== 'none') { return true; }
-        if (s.boxShadow && s.boxShadow !== 'none') { return true; }
-        var sides = ['Top', 'Right', 'Bottom', 'Left'];
-        for (var i = 0; i < sides.length; i++)
-        {
-            if ((parseFloat(s['border' + sides[i] + 'Width']) || 0) > 0) { return true; }
-        }
-        return false;
-    }
-
-    function hudPseudoRect(parent, parentStyle, ps)
-    {
-        var bl = parseFloat(parentStyle.borderLeftWidth) || 0;
-        var br = parseFloat(parentStyle.borderRightWidth) || 0;
-        var bt = parseFloat(parentStyle.borderTopWidth) || 0;
-        var bb = parseFloat(parentStyle.borderBottomWidth) || 0;
-        var innerW = Math.max(0, parent.w - bl - br), innerH = Math.max(0, parent.h - bt - bb);
-        var w = hudCssLen(ps.width, innerW), h = hudCssLen(ps.height, innerH);
-        if (!(w > 0) || !(h > 0)) { return null; }
-        var x = hudCssLen(ps.left, innerW);
-        if (x === null)
-        {
-            var right = hudCssLen(ps.right, innerW);
-            x = right === null ? 0 : innerW - right - w;
-        }
-        var y = hudCssLen(ps.top, innerH);
-        if (y === null)
-        {
-            var bottom = hudCssLen(ps.bottom, innerH);
-            y = bottom === null ? 0 : innerH - bottom - h;
-        }
-        /* 绝对定位的伪元素以 padding box 为基准，补回父元素边框。 */
-        x += bl + (hudCssLen(ps.marginLeft, innerW) || 0);
-        y += bt + (hudCssLen(ps.marginTop, innerH) || 0);
-        return { x: parent.x + x, y: parent.y + y, w: w, h: h };
-    }
-
-    function hudRadius(s, r)
-    {
-        var v = hudCssLen(String(s.borderTopLeftRadius || '0px').split(/[\s,]+/)[0],
-            Math.max(r.w, r.h)) || 0;
-        return Math.max(0, Math.min(v, r.w / 2, r.h / 2));
-    }
-
-    function hudPathRoundRect(g, r, rad)
-    {
-        rad = Math.max(0, Math.min(rad, r.w / 2, r.h / 2));
-        g.beginPath();
-        if (rad <= 0) { g.rect(r.x, r.y, r.w, r.h); return; }
-        g.moveTo(r.x + rad, r.y);
-        g.arcTo(r.x + r.w, r.y, r.x + r.w, r.y + r.h, rad);
-        g.arcTo(r.x + r.w, r.y + r.h, r.x, r.y + r.h, rad);
-        g.arcTo(r.x, r.y + r.h, r.x, r.y, rad);
-        g.arcTo(r.x, r.y, r.x + r.w, r.y, rad);
-        g.closePath();
-    }
-
-    function hudExpand(r, s)
-    {
-        var pad = 0, sh = hudParseBoxShadow(s.boxShadow);
-        for (var i = 0; i < sh.length; i++)
-        {
-            if (sh[i].inset) { continue; }
-            pad = Math.max(pad, Math.abs(sh[i].x) + sh[i].blur / 2 + sh[i].spread,
-                Math.abs(sh[i].y) + sh[i].blur / 2 + sh[i].spread);
-        }
-        /* text-shadow 也属于绘制范围：文字移动/改字时若不算进脏区，
-         * 阴影会留在旧位置，连续缩放就叠成一条糊边。 */
-        var ts = hudParseBoxShadow(s.textShadow);
-        for (var j = 0; j < ts.length; j++)
-        {
-            if (ts[j].inset) { continue; }
-            pad = Math.max(pad, Math.abs(ts[j].x) + ts[j].blur,
-                Math.abs(ts[j].y) + ts[j].blur);
-        }
-        return { x: r.x - pad, y: r.y - pad, w: r.w + 2 * pad, h: r.h + 2 * pad };
-    }
-
-    function hudIntersect(a, b)
-    {
-        if (!a || !b) { return null; }
-        var x0 = Math.max(a.x, b.x), y0 = Math.max(a.y, b.y);
-        var x1 = Math.min(a.x + a.w, b.x + b.w), y1 = Math.min(a.y + a.h, b.y + b.h);
-        if (!(x1 > x0 && y1 > y0)) { return null; }
-        /* 嵌套裁剪取更小的圆角，保持圆角容器的圆头裁剪语义 */
-        return { x: x0, y: y0, w: x1 - x0, h: y1 - y0,
-            rad: Math.min(a.rad || 0, b.rad || 0) || 0 };
-    }
-
-    /* 应用裁剪：带圆角的 clip（圆角容器）用圆角路径，普通 clip 用矩形 */
-    function hudApplyClip(g, clip)
-    {
-        g.beginPath();
-        if (clip && clip.rad > 0)
-        {
-            hudPathRoundRect(g, clip, Math.min(clip.rad, clip.w / 2, clip.h / 2));
-        }
-        else if (clip)
-        {
-            g.rect(clip.x, clip.y, clip.w, clip.h);
-        }
-        g.clip();
-    }
-
-    function hudHit(a, b)
-    {
-        return !!(a && b && a.x < b.x + b.w && a.x + a.w > b.x &&
-            a.y < b.y + b.h && a.y + a.h > b.y);
-    }
-
-    function hudHits(r, rects)
-    {
-        for (var i = 0; i < rects.length; i++) { if (hudHit(r, rects[i])) { return true; } }
-        return false;
-    }
-
-    function hudMergeRects(list)
-    {
-        var out = [];
-        for (var i = 0; i < list.length; i++)
-        {
-            var a = list[i];
-            if (!a || a.w <= 0 || a.h <= 0) { continue; }
-            var merged = false;
-            for (var j = 0; j < out.length; j++)
-            {
-                if (!hudHit(a, out[j])) { continue; }
-                var b = out[j];
-                var x0 = Math.min(a.x, b.x), y0 = Math.min(a.y, b.y);
-                var x1 = Math.max(a.x + a.w, b.x + b.w), y1 = Math.max(a.y + a.h, b.y + b.h);
-                out[j] = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-                a = out[j];
-                merged = true;
-            }
-            if (!merged) { out.push(a); }
-        }
-        return out;
-    }
-
-    function hudDrawShadow(g, r, shadows, rad)
-    {
-        if (!shadows || !shadows.length) { return; }
-        for (var i = 0; i < shadows.length; i++)
-        {
-            var sh = shadows[i];
-            if (sh.inset || !sh.color) { continue; }
-            g.save();
-            if (sh.blur > 0)
-            {
-                g.shadowColor = sh.color;
-                g.shadowBlur = sh.blur / 2;
-                g.shadowOffsetX = sh.x;
-                g.shadowOffsetY = sh.y;
-                g.fillStyle = sh.color;
-                hudPathRoundRect(g, r, rad);
-                g.fill();
-            }
-            else if (sh.spread > 0)
-            {
-                g.fillStyle = sh.color;
-                hudPathRoundRect(g, { x: r.x - sh.spread, y: r.y - sh.spread,
-                    w: r.w + 2 * sh.spread, h: r.h + 2 * sh.spread }, rad + sh.spread);
-                g.fill();
-            }
-            g.restore();
-        }
-    }
-
-    /* inset 阴影必须在底色之上画：旧 .pick-mark 的 1px 内高光就是这种写法。 */
-    function hudDrawInsetShadow(g, r, shadows, rad)
-    {
-        if (!shadows || !shadows.length) { return; }
-        for (var i = 0; i < shadows.length; i++)
-        {
-            var sh = shadows[i];
-            if (!sh.inset || !sh.color) { continue; }
-            var w = Math.max(1, sh.spread || sh.blur || 1);
-            g.save();
-            g.strokeStyle = sh.color;
-            g.lineWidth = w;
-            hudPathRoundRect(g, { x: r.x + w / 2, y: r.y + w / 2,
-                w: Math.max(0, r.w - w), h: Math.max(0, r.h - w) },
-                Math.max(0, rad - w / 2));
-            g.stroke();
-            g.restore();
-        }
-    }
-
-    function hudDrawBorders(g, r, s, rad)
-    {
-        var sides = ['Top', 'Right', 'Bottom', 'Left'];
-        var ws = [], cs = [], ss = [];
-        for (var i = 0; i < sides.length; i++)
-        {
-            var k = sides[i];
-            ws.push(parseFloat(s['border' + k + 'Width']) || 0);
-            cs.push(s['border' + k + 'Color'] || s.color || '#000');
-            ss.push(s['border' + k + 'Style'] || 'solid');
-        }
-        /* 圆角元素用描边而不是四条直角矩形，否则胶囊边框会把背景方角化，
-         * 看起来像在文字外又套了一个矩形框。 */
-        var uniform = rad > 0 && ws[0] > 0;
-        for (var u = 1; u < 4; u++)
-        {
-            if (ws[u] !== ws[0] || cs[u] !== cs[0] || ss[u] !== ss[0]) { uniform = false; }
-        }
-        if (uniform)
-        {
-            var w = ws[0];
-            g.save();
-            g.strokeStyle = cs[0];
-            g.lineWidth = w;
-            if (ss[0] === 'dashed') { g.setLineDash([w * 3, w * 3]); }
-            else if (ss[0] === 'dotted')
-            {
-                g.setLineDash([w, w]);
-                g.lineCap = 'round';
-            }
-            hudPathRoundRect(g, { x: r.x + w / 2, y: r.y + w / 2,
-                w: Math.max(0, r.w - w), h: Math.max(0, r.h - w) },
-                Math.max(0, rad - w / 2));
-            g.stroke();
-            g.restore();
-            return;
-        }
-        for (var j = 0; j < 4; j++)
-        {
-            if (ws[j] <= 0) { continue; }
-            g.fillStyle = cs[j];
-            /* 边框像素对齐：浏览器把 1px 边框吸附到设备像素，canvas fillRect
-             * 落在分数坐标上就糊成 2px（比例尺 U 形刻度线发粗的根因） */
-            var x0 = Math.round(r.x), y0 = Math.round(r.y);
-            var x1 = Math.round(r.x + r.w), y1 = Math.round(r.y + r.h);
-            if (j === 0) { g.fillRect(x0, y0, x1 - x0, ws[j]); }
-            else if (j === 2) { g.fillRect(x0, y1 - ws[j], x1 - x0, ws[j]); }
-            else if (j === 3) { g.fillRect(x0, y0, ws[j], y1 - y0); }
-            else { g.fillRect(x1 - ws[j], y0, ws[j], y1 - y0); }
-        }
-    }
-
-    function hudEllipsis(g, text, x, y, maxW, paint)
-    {
-        paint = paint || function (t, tx, ty) { g.fillText(t, tx, ty); };
-        if (g.measureText(text).width <= maxW) { paint(text, x, y); return; }
-        var lo = 0, hi = text.length;
-        while (lo < hi)
-        {
-            var mid = (lo + hi + 1) >> 1;
-            if (g.measureText(text.slice(0, mid) + '…').width <= maxW) { lo = mid; }
-            else { hi = mid - 1; }
-        }
-        paint(text.slice(0, lo) + '…', x, y);
-    }
-
-    function hudDrawText(g, r, s, text, tag)
-    {
-        text = String(text || '').trim();
-        if (!text) { return; }
-        if (s.textTransform === 'uppercase') { text = text.toUpperCase(); }
-        else if (s.textTransform === 'lowercase') { text = text.toLowerCase(); }
-        var fs = parseFloat(s.fontSize) || 11;
-        var font = [s.fontStyle, s.fontVariant, s.fontWeight, fs + 'px', s.fontFamily]
-            .filter(function (v) { return v && v !== 'normal'; }).join(' ');
-        g.font = font || (fs + 'px sans-serif');
-        g.fillStyle = s.color || '#000';
-        /* 字面加粗补偿：DOM 用 ClearType 亚像素渲染，笔画观感比 canvas 灰度 AA
-         * 粗一档（11px 中文尤其明显）。用同色 0.4px 级描边把字面加厚，两套显示
-         * 观感一致；描边极细，不会出现轮廓晕圈 */
-        /* 标定钩子（自动搜索用，生产默认 null）：全局文字平移/加粗微调 */
-        var cal = (global.MV && global.MV.app && global.MV.app._hudTextCal) || null;
-        var thicken = Math.min(0.5, fs * 0.012);
-        if (cal && cal.thicken != null) { thicken = cal.thicken; }
-        if (thicken > 0.15)
-        {
-            g.strokeStyle = g.fillStyle;
-            g.lineWidth = thicken;
-            g.lineJoin = 'round';
-            g.lineCap = 'round';
-        }
-        var paint = function (t, tx, ty)
-        {
-            g.fillText(t, tx, ty);
-            if (thicken > 0.15) { g.strokeText(t, tx, ty); }
-        };
-        var pl = parseFloat(s.paddingLeft) || 0, pr = parseFloat(s.paddingRight) || 0;
-        var pt = parseFloat(s.paddingTop) || 0;
-        var pb = parseFloat(s.paddingBottom) || 0;
-        if (s.textAlign === 'center') { g.textAlign = 'center'; }
-        else if (s.textAlign === 'right' || s.textAlign === 'end') { g.textAlign = 'right'; }
-        else { g.textAlign = 'left'; }
-        var calShift = cal;
-        var tx = (g.textAlign === 'center' ? r.x + r.w / 2
-            : g.textAlign === 'right' ? r.x + r.w - pr : r.x + pl) + (calShift ? (calShift.dx || 0) : 0);
-        var flexCenter = (s.display === 'flex' || s.display === 'inline-flex') &&
-            s.alignItems === 'center';
-        var btnCenter = /^(BUTTON|INPUT)$/i.test(tag || '');   // 按钮 CSS 有固定 line-height，不能拿它判居中
-        var singleLine = s.whiteSpace === 'nowrap' || s.textOverflow === 'ellipsis' ||
-            flexCenter || btnCenter;
-        /* 单行文本基线：用字体度量复刻 CSS 行盒居中 ——
-         * textBaseline='middle' 的 em 盒中点与 CSS 的
-         * 「(行盒高 - ascent - descent)/2 + ascent」基线公式相差约 1px，
-         * 11px 中文下就是角标/进度条文字整体偏移的来源。 */
-        var m0 = g.measureText('Mg03');
-        var asc = m0.fontBoundingBoxAscent, desc = m0.fontBoundingBoxDescent;
-        var hasMetrics = isFinite(asc) && isFinite(desc) && (asc + desc) > 0;
-        var lh = parseFloat(s.lineHeight);
-        if (!isFinite(lh)) { lh = hasMetrics ? asc + desc : fs * 1.4; }
-        var contentH = Math.max(0, r.h - pt - pb);
-        var calY=(calShift?(calShift.dy||0):0);
-        var ty;
-        if (singleLine)
-        {
-            g.textBaseline = 'alphabetic';
-            /* 单行行盒在内容区垂直居中（flex 居中 / 按钮特判同口径） */
-            if (hasMetrics)
-            {
-                ty = r.y + pt + (contentH - (asc + desc)) / 2 + asc + calY;
-            }
-            else
-            {
-                g.textBaseline = 'middle';
-                ty = r.y + pt + contentH / 2 + calY;
-            }
-        }
-        else
-        {
-            g.textBaseline = 'alphabetic';
-            /* 普通块级：行盒从顶部排，半行距 = (line-height - 字体高) / 2 */
-            ty = r.y + pt + (lh - (asc + desc)) / 2 + asc + calY;
-        }
-        var avail = Math.max(0, r.w - pl - pr);
-        var sh = hudParseBoxShadow(s.textShadow);
-        var saved = false;
-        if (sh.length && sh[0].color)
-        {
-            g.save(); saved = true;
-            g.shadowColor = sh[0].color;
-            g.shadowBlur = sh[0].blur || 0;
-            g.shadowOffsetX = sh[0].x || 0;
-            g.shadowOffsetY = sh[0].y || 0;
-        }
-        if ('letterSpacing' in g && s.letterSpacing && s.letterSpacing !== 'normal')
-        {
-            g.letterSpacing = s.letterSpacing;
-        }
-        /* nowrap 只表示不换行；只有 text-overflow:ellipsis 才允许省略号。
-         * 旧拾取窗的 pre-line 文本必须逐行画，不能把 \n 当一个字符量宽。 */
-        var ellipsis = s.textOverflow === 'ellipsis';
-        var ws = s.whiteSpace || '';
-        var nowrap = ws === 'nowrap' || ellipsis || btnCenter;
-        var pre = ws === 'pre' || ws === 'pre-wrap' || ws === 'pre-line';
-        var lines = pre ? String(text).split(/\r?\n/) : [text];
-        if (ws === 'pre-line')
-        {
-            for (var li = 0; li < lines.length; li++)
-            {
-                lines[li] = lines[li].replace(/[\t ]+/g, ' ');
-            }
-        }
-        for (var lj = 0; lj < lines.length; lj++)
-        {
-            var yy = ty + lj * lh, lineText = lines[lj];
-            if (ellipsis) { hudEllipsis(g, lineText, tx, yy, avail, paint); continue; }
-            if (nowrap || ws === 'pre' || !(avail > 0) || g.measureText(lineText).width <= avail)
-            {
-                paint(lineText, tx, yy);
-                continue;
-            }
-            var line = '', cy = yy;
-            for (var ci = 0; ci < lineText.length; ci++)
-            {
-                var test = line + lineText.charAt(ci);
-                if (g.measureText(test).width > avail && line)
-                {
-                    paint(line, tx, cy);
-                    line = lineText.charAt(ci); cy += lh;
-                }
-                else { line = test; }
-            }
-            if (line) { paint(line, tx, cy); }
-        }
-        if (saved) { g.restore(); }
-    }
-
-    function hudSvgDash(v)
-    {
-        if (!v || v === 'none') { return []; }
-        var out = [], parts = String(v).split(/[\s,]+/);
-        for (var i = 0; i < parts.length; i++)
-        {
-            var n = parseFloat(parts[i]);
-            if (isFinite(n)) { out.push(n); }
-        }
-        return out;
-    }
-
-    /* 内联 SVG 只有几何属性，通用节点绘制器读不到；这里把简单几何转成绘制指令。 */
-    function hudSvgShapes(el, color)
-    {
-        var vb = String(el.getAttribute('viewBox') || '0 0 20 20').trim()
-            .split(/[\s,]+/).map(Number);
-        if (vb.length < 4 || !isFinite(vb[2]) || !isFinite(vb[3])) { vb = [0, 0, 20, 20]; }
-        var shapes = [];
-        for (var i = 0; i < el.children.length; i++)
-        {
-            var c = el.children[i], tag = String(c.tagName || '').toLowerCase();
-            var cs = null;
-            try { cs = global.getComputedStyle(c); } catch (e) { }
-            var attr = function (n, d)
-            {
-                var v = parseFloat(c.getAttribute(n));
-                return isFinite(v) ? v : d;
-            };
-            var fill = (cs && cs.fill) || c.getAttribute('fill') || 'none';
-            var stroke = (cs && cs.stroke) || c.getAttribute('stroke') || 'none';
-            if (fill === 'currentColor') { fill = color; }
-            if (stroke === 'currentColor') { stroke = color; }
-            var sh = { tag: tag, fill: fill, stroke: stroke,
-                sw: parseFloat(cs && cs.strokeWidth) || attr('stroke-width', 1),
-                dash: (cs && cs.strokeDasharray !== 'none' && cs.strokeDasharray) ||
-                      c.getAttribute('stroke-dasharray') || '',
-                cap: (cs && cs.strokeLinecap) || 'butt',
-                join: (cs && cs.strokeLinejoin) || 'miter' };
-            if (tag === 'rect')
-            {
-                sh.x = attr('x', 0); sh.y = attr('y', 0);
-                sh.w = attr('width', 0); sh.h = attr('height', 0);
-            }
-            else if (tag === 'circle')
-            {
-                sh.cx = attr('cx', 0); sh.cy = attr('cy', 0); sh.r = attr('r', 0);
-            }
-            else if (tag === 'line')
-            {
-                sh.x1 = attr('x1', 0); sh.y1 = attr('y1', 0);
-                sh.x2 = attr('x2', 0); sh.y2 = attr('y2', 0);
-            }
-            else if (tag === 'polygon' || tag === 'polyline')
-            {
-                var nums = String(c.getAttribute('points') || '').trim().split(/[\s,]+/);
-                sh.points = [];
-                for (var p = 0; p + 1 < nums.length; p += 2)
-                {
-                    var px = parseFloat(nums[p]), py = parseFloat(nums[p + 1]);
-                    if (isFinite(px) && isFinite(py)) { sh.points.push([px, py]); }
-                }
-            }
-            else if (tag === 'path') { sh.d = c.getAttribute('d') || ''; }
-            else { continue; }
-            shapes.push(sh);
-        }
-        return { vb: { x: vb[0], y: vb[1], w: vb[2], h: vb[3] }, shapes: shapes };
-    }
-
-    function hudDrawSvg(g, op)
-    {
-        var r = op.rect, svg = op.svg;
-        if (!r || !svg || !(svg.vb.w > 0) || !(svg.vb.h > 0)) { return; }
-        g.save();
-        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { hudApplyClip(g, op.clip); }
-        var sx = r.w / svg.vb.w, sy = r.h / svg.vb.h;
-        g.translate(r.x - svg.vb.x * sx, r.y - svg.vb.y * sy);
-        g.scale(sx, sy);
-        for (var i = 0; i < svg.shapes.length; i++)
-        {
-            var sh = svg.shapes[i], path = null, made = false;
-            g.beginPath();
-            if (sh.tag === 'rect') { g.rect(sh.x, sh.y, sh.w, sh.h); made = true; }
-            else if (sh.tag === 'circle')
-            {
-                g.arc(sh.cx, sh.cy, sh.r, 0, Math.PI * 2); made = true;
-            }
-            else if (sh.tag === 'line')
-            {
-                g.moveTo(sh.x1, sh.y1); g.lineTo(sh.x2, sh.y2); made = true;
-            }
-            else if (sh.points && sh.points.length)
-            {
-                for (var p = 0; p < sh.points.length; p++)
-                {
-                    if (p === 0) { g.moveTo(sh.points[p][0], sh.points[p][1]); }
-                    else { g.lineTo(sh.points[p][0], sh.points[p][1]); }
-                }
-                if (sh.tag === 'polygon') { g.closePath(); }
-                made = true;
-            }
-            else if (sh.d && global.Path2D)
-            {
-                path = new global.Path2D(sh.d); made = true;
-            }
-            if (!made) { continue; }
-            if (sh.fill && sh.fill !== 'none')
-            {
-                g.fillStyle = sh.fill;
-                if (path) { g.fill(path); } else { g.fill(); }
-            }
-            if (sh.stroke && sh.stroke !== 'none')
-            {
-                g.strokeStyle = sh.stroke;
-                g.lineWidth = sh.sw;
-                g.lineCap = sh.cap;
-                g.lineJoin = sh.join;
-                g.setLineDash(hudSvgDash(sh.dash));
-                if (path) { g.stroke(path); } else { g.stroke(); }
-            }
-        }
-        g.restore();
-    }
-
-    /* 旧 .pick-mark 用 backdrop-filter 做玻璃底；HUD 是独立 canvas，
-     * 只能从 WebGL 底图取同一区域，滤镜后再让半透明底色叠上去。 */
-    function hudDrawBackdrop(g, r, s, rad)
-    {
-        var filter = s.backdropFilter || '';
-        if (!filter || filter === 'none' || !('filter' in g)) { return; }
-        var gl = document.getElementById('gl');
-        if (!gl || !gl.width || !gl.height) { return; }
-        var app = global.MV && global.MV.app;
-        var dpr = (app && app.dpr) || 1;
-        var sx = Math.max(0, Math.round(r.x * dpr)), sy = Math.max(0, Math.round(r.y * dpr));
-        var sw = Math.min(gl.width - sx, Math.round(r.w * dpr));
-        var sh = Math.min(gl.height - sy, Math.round(r.h * dpr));
-        if (sw <= 0 || sh <= 0) { return; }
-        g.save();
-        hudPathRoundRect(g, r, rad);
-        g.clip();
-        g.filter = filter;
-        g.drawImage(gl, sx, sy, sw, sh, r.x, r.y, r.w, r.h);
-        g.restore();
-    }
-
-    function hudDrawNode(g, op)
-    {
-        var r = op.rect, s = op.s;
-        if (!r || !s) { return; }
-        g.save();
-        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { hudApplyClip(g, op.clip); }
-        var rad = hudRadius(s, r);
-        var shadows = hudParseBoxShadow(s.boxShadow);
-        hudDrawShadow(g, r, shadows, rad);
-        hudDrawBackdrop(g, r, s, rad);
-        /* 背景按边框宽度内缩后再填（等效 CSS 背景裁到边框盒内侧）：
-         * 否则圆角胶囊的白底会从彩色描边外露出一档，形成"描边外白圈"。
-         * 无描边时 bw=0，退化为原来的整盒填充，行为不变。 */
-        var bw = Math.max(parseFloat(s.borderTopWidth) || 0, parseFloat(s.borderBottomWidth) || 0,
-            parseFloat(s.borderLeftWidth) || 0, parseFloat(s.borderRightWidth) || 0);
-        var bgR = { x: r.x + bw, y: r.y + bw, w: Math.max(0, r.w - 2 * bw), h: Math.max(0, r.h - 2 * bw) };
-        var bgRad = Math.max(0, rad - bw);
-        if (s.backgroundColor && s.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
-            s.backgroundColor !== 'transparent')
-        {
-            g.fillStyle = s.backgroundColor;
-            hudPathRoundRect(g, bgR, bgRad);
-            g.fill();
-        }
-        var grad = hudParseLinearGradient(s.backgroundImage, r);
-        if (grad)
-        {
-            var lg = g.createLinearGradient(grad.x0, grad.y0, grad.x1, grad.y1);
-            for (var i = 0; i < grad.stops.length; i++)
-            {
-                lg.addColorStop(Math.max(0, Math.min(1, grad.stops[i].at)), grad.stops[i].color);
-            }
-            g.fillStyle = lg;
-            hudPathRoundRect(g, bgR, bgRad);
-            g.fill();
-        }
-        hudDrawInsetShadow(g, r, shadows, rad);
-        hudDrawBorders(g, r, s, rad);
-        hudDrawText(g, r, s, op.text, op.tag);
-        g.restore();
-    }
-
-    function hudDrawCanvas(g, op)
-    {
-        g.save();
-        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { hudApplyClip(g, op.clip); }
-        g.drawImage(op.el, op.rect.x, op.rect.y, op.rect.w, op.rect.h);
-        g.restore();
-    }
-
-    function hudDrawScroll(g, op)
-    {
-        g.save();
-        g.globalAlpha = op.alpha == null ? 1 : op.alpha;
-        if (op.clip) { hudApplyClip(g, op.clip); }
-        g.fillStyle = op.track;
-        g.fillRect(op.rect.x, op.rect.y, op.rect.w, op.rect.h);
-        g.fillStyle = op.thumbColor;
-        g.beginPath();
-        if (g.roundRect) { g.roundRect(op.thumbRect.x, op.thumbRect.y, op.thumbRect.w, op.thumbRect.h, 2); }
-        else { g.rect(op.thumbRect.x, op.thumbRect.y, op.thumbRect.w, op.thumbRect.h); }
-        g.fill();
-        g.restore();
-    }
-
-    function hudRootZ(el)
-    {
-        try
-        {
-            var z = parseInt(global.getComputedStyle(el).zIndex, 10);
-            return isFinite(z) ? z : 0;
-        }
-        catch (e) { return 0; }
-    }
-
-    function hudRootOrder(a, b)
-    {
-        var za = hudRootZ(a), zb = hudRootZ(b);
-        if (za !== zb) { return za - zb; }
-        if (a === b) { return 0; }
-        return (a.compareDocumentPosition(b) & 4) ? -1 : 1;
-    }
-
-    /* 从缓存快照生成显示列表，按 key 差分后只刷变化区域。 */
-    App.prototype.drawHud = function ()
-    {
-        var hud = document.getElementById('hud');
-        var area = document.getElementById('view-area');
-        if (!hud || !area) { return; }
-        var ar = area.getBoundingClientRect();
-        this._hudAreaRect = { x: ar.left, y: ar.top, w: ar.width, h: ar.height };
-        var dpr = this.dpr || 1;
-        var cw = Math.round(ar.width * dpr), ch = Math.round(ar.height * dpr);
-        /* 缓存失效必须整帧重画：只重置快照时若样式签名没变，
-         * 后面的 diff 会判成无变化直接返回，旧像素（含上次阴影）就留在画布上。 */
-        var cacheDirty = this._hudCacheDirty || !this._hudSnap;
-        var full = hud.width !== cw || hud.height !== ch || cacheDirty;
-        if (full) { hud.width = cw; hud.height = ch; }
-        if (cacheDirty)
-        {
-            this._hudSnap = Object.create(null);
-            this._hudCacheDirty = false;
-            this._hudCanvasEpoch++;   // canvas 内容无 DOM 特征，靠 epoch 强制更新签名
-        }
-        var g = hud.getContext('2d');
-        g.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-        /* 视口覆盖层以 DOM 子节点为准，动态创建的标记层和配准表也会被收集；
-         * z-index 决定遮挡顺序，同层级再按 DOM 顺序，和 CSS 叠放一致。 */
-        var roots = [];
-        for (var ri = 0; ri < area.children.length; ri++)
-        {
-            var child = area.children[ri];
-            if (child.id === 'gl' || child.id === 'hud' || child.id === 'seg-overlay') { continue; }
-            roots.push(child);
-        }
-        roots.sort(hudRootOrder);
-        var ops = [];
-        for (var ri = 0; ri < roots.length; ri++)
-        {
-            this.hudCollect(roots[ri], { alpha: 1, clip: null }, ops);
-        }
-
-        var prev = this._hudOps || [], prevMap = Object.create(null), newMap = Object.create(null);
-        for (var pi = 0; pi < prev.length; pi++) { prevMap[prev[pi].key] = prev[pi]; }
-        for (var ni = 0; ni < ops.length; ni++) { newMap[ops[ni].key] = ops[ni]; }
-        var changed = [];
-        for (var ci = 0; ci < ops.length; ci++)
-        {
-            var p = prevMap[ops[ci].key];
-            if (!p || p.sig !== ops[ci].sig)
-            {
-                changed.push(ops[ci]);
-                if (p) { changed.push(p); }   // 旧位置必须一起清，否则移动元素会拖影
-            }
-        }
-        for (var di = 0; di < prev.length; di++)
-        {
-            if (!newMap[prev[di].key]) { changed.push(prev[di]); }
-        }
-        if (!full && changed.length === 0) { return; }
-
-        var rects = [{ x: 0, y: 0, w: ar.width, h: ar.height }];
-        if (!full)
-        {
-            rects = [];
-            for (var wi = 0; wi < changed.length; wi++) { rects.push(changed[wi].box); }
-            rects = hudMergeRects(rects);
-        }
-        for (var q = 0; q < rects.length; q++)
-        {
-            g.clearRect(rects[q].x, rects[q].y, rects[q].w, rects[q].h);
-        }
-        /* 补画必须限制在脏区内，否则容器背景会整块重画，盖掉区外静态子文字。 */
-        if (!full)
-        {
-            g.save();
-            g.beginPath();
-            for (var qi = 0; qi < rects.length; qi++)
-            {
-                g.rect(rects[qi].x, rects[qi].y, rects[qi].w, rects[qi].h);
-            }
-            g.clip();
-        }
-        for (var oi = 0; oi < ops.length; oi++)
-        {
-            var op = ops[oi];
-            if (!full && !hudHits(op.box, rects)) { continue; }
-            if (op.kind === 'canvas') { hudDrawCanvas(g, op); }
-            else if (op.kind === 'scroll') { hudDrawScroll(g, op); }
-            else if (op.kind === 'svg') { hudDrawSvg(g, op); }
-            else { hudDrawNode(g, op); }
-        }
-        if (!full) { g.restore(); }
-        this._hudOps = ops;
-    };
-
-    /* 读取一次 computed style/rect 并缓存，直到 Mutation/ResizeObserver 失效。 */
-    App.prototype.hudSnap = function (el, pseudo)
-    {
-        if (!el) { return null; }
-        var base = el.__hudKey || (el.__hudKey = 'hud' + (++this._hudKeySeq));
-        var key = base + (pseudo || '');
-        var cached = this._hudSnap[key];
-        if (cached) { return cached; }
-        var cs;
-        try { cs = global.getComputedStyle(el, pseudo || null); }
-        catch (e) { return null; }
-        var r = null;
-        if (pseudo)
-        {
-            var parent = this.hudSnap(el, null);
-            if (parent && parent.rect)
-            {
-                r = hudPseudoRect(parent.rect, parent.s, hudSnapStyle(cs, HUD_PSEUDO_KEYS));
-            }
-        }
-        else
-        {
-            var br = el.getBoundingClientRect();
-            var ar = this._hudAreaRect || { x: 0, y: 0 };
-            r = { x: br.left - ar.x, y: br.top - ar.y, w: br.width, h: br.height };
-        }
-        if (!r) { return null; }
-        var s = hudSnapStyle(cs, pseudo ? HUD_PSEUDO_KEYS : HUD_STYLE_KEYS);
-        var text = pseudo
-            ? (cs.content && cs.content !== 'none' ? String(cs.content).replace(/^["']|["']$/g, '') : '')
-            : hudOwnText(el);
-        var scroll = !pseudo ? { top: el.scrollTop || 0, h: el.clientHeight || 0, sh: el.scrollHeight || 0 } : null;
-        var alpha = parseFloat(s.opacity);
-        var renderable = s.display !== 'none' && s.visibility !== 'hidden' && r.w > 0 && r.h > 0;
-        var snap = {
-            key: key, el: el, s: s, rect: r, text: text, scroll: scroll,
-            renderable: renderable,                       // 布局容器无自身绘制也要遍历子节点
-            visible: renderable && hudHasPaint(s, text),  // 自身是否需要落到 HUD
-            sig: JSON.stringify([[r.x, r.y, r.w, r.h], s, text, scroll])
-        };
-        this._hudSnap[key] = snap;
-        return snap;
-    };
-
-    App.prototype.hudPseudoOp = function (el, pseudo, alpha, clip, out)
-    {
-        var snap = this.hudSnap(el, pseudo);
-        if (!snap || !snap.visible) { return; }
-        var opA = parseFloat(snap.s.opacity);
-        var a = alpha * (isFinite(opA) ? opA : 1);
-        var expanded = hudExpand(snap.rect, snap.s);
-        var box = clip ? hudIntersect(expanded, clip) : expanded;
-        if (!box) { return; }
-        out.push({ key: snap.key, kind: 'node', el: el, s: snap.s, rect: snap.rect,
-            text: snap.text, tag: '', alpha: a, clip: clip, box: box,
-            sig: JSON.stringify([snap.sig, a, clip]) });
-    };
-
-    App.prototype.hudCollectScrollbar = function (el, alpha, clip, out)
-    {
-        if (!el) { return; }
-        var snap = this.hudSnap(el, null);
-        if (!snap || !snap.renderable) { return; }
-        /* 只有真正显示滚动条的容器才画；绝对定位的伪元素会把 scrollHeight 撑大，
-         * 不能仅凭 scrollHeight 判定，否则每个标签都会多一个矩形块。 */
-        var oy = snap.s.overflowY;
-        if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') { return; }
-        if (el.scrollHeight <= el.clientHeight + 1) { return; }
-        var r = snap.rect, w = 6;
-        var track = { x: r.x + r.w - w, y: r.y + 2, w: w, h: Math.max(0, r.h - 4) };
-        var thumbH = Math.max(20, track.h * el.clientHeight / Math.max(1, el.scrollHeight));
-        var thumbY = track.y + (track.h - thumbH) *
-            ((el.scrollTop || 0) / Math.max(1, el.scrollHeight - el.clientHeight));
-        var trackCs = null, thumbCs = null;
-        try
-        {
-            trackCs = global.getComputedStyle(el, '::-webkit-scrollbar-track');
-            thumbCs = global.getComputedStyle(el, '::-webkit-scrollbar-thumb');
-        }
-        catch (e) { /* 伪元素不支持时退回继承色 */ }
-        /* Chrome 不支持读取 ::-webkit-scrollbar-* 的 computed style，
-         * 回退到主题变量，不能拿正文文字色当滑块（会得到一条亮白滚动条）。 */
-        var themeTrack = '', themeThumb = '';
-        try
-        {
-            var rootCs = global.getComputedStyle(document.documentElement);
-            themeTrack = rootCs.getPropertyValue('--bg-deep').trim();
-            themeThumb = rootCs.getPropertyValue('--line').trim();
-        }
-        catch (e) { /* 变量读不到就保留下面的兜底色 */ }
-        var trackColor = trackCs && trackCs.backgroundColor &&
-            trackCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? trackCs.backgroundColor :
-            (themeTrack || 'rgba(0,0,0,.08)');
-        var thumbColor = thumbCs && thumbCs.backgroundColor &&
-            thumbCs.backgroundColor !== 'rgba(0, 0, 0, 0)' ? thumbCs.backgroundColor :
-            (themeThumb || snap.s.color || '#888');
-        var box = clip ? hudIntersect(track, clip) : track;
-        if (!box) { return; }
-        out.push({ key: snap.key + '::scroll', kind: 'scroll', rect: track,
-            thumbRect: { x: track.x, y: thumbY, w: w, h: thumbH },
-            track: trackColor, thumbColor: thumbColor, alpha: alpha, clip: clip, box: box,
-            sig: JSON.stringify([box, thumbY, thumbH, trackColor, thumbColor, alpha, clip]) });
-    };
-
-    App.prototype.hudCollect = function (el, ctx, out)
-    {
-        if (!el) { return; }
-        var snap = this.hudSnap(el, null);
-        if (!snap || !snap.renderable) { return; }
-        var s = snap.s, r = snap.rect;
-        var clip = ctx.clip;
-        if (s.overflowX !== 'visible' || s.overflowY !== 'visible')
-        {
-            var bl = parseFloat(s.borderLeftWidth) || 0, bt = parseFloat(s.borderTopWidth) || 0;
-            var br = parseFloat(s.borderRightWidth) || 0, bb = parseFloat(s.borderBottomWidth) || 0;
-            var inner = { x: r.x + bl, y: r.y + bt,
-                w: Math.max(0, r.w - bl - br), h: Math.max(0, r.h - bt - bb) };
-            var clipped = clip ? hudIntersect(clip, inner) : inner;
-            /* 元素自身 overflow 与祖先 clip 完全不相交（滚动后移到可视区外）：
-             * 必须直接跳过整棵子树。旧代码把 null 当成"没有 clip"继续递归，
-             * 导致滚出面板的文字反而无裁剪地画在面板外。 */
-            if (!clipped) { return; }
-            /* 圆角容器（如 .pg-bar 圆角 3px 内裹渐变填充条）：clip 带上圆角，
-             * 绘制时用圆角路径裁剪 —— 否则子元素画成直角，圆头/容器底色丢失 */
-            var rad = hudRadius(s, inner);
-            if (rad > 0) { clipped.rad = Math.min(rad, clipped.w / 2, clipped.h / 2); }
-            clip = clipped;
-        }
-        var opA = parseFloat(s.opacity);
-        var alpha = (ctx.alpha == null ? 1 : ctx.alpha) * (isFinite(opA) ? opA : 1);
-        var box = clip ? hudIntersect(hudExpand(r, s), clip) : hudExpand(r, s);
-        if (!box) { return; }
-        if (String(el.tagName).toLowerCase() === 'svg')
-        {
-            var svg = hudSvgShapes(el, s.color);
-            out.push({ key: snap.key, kind: 'svg', el: el, rect: r, alpha: alpha,
-                clip: clip, box: box, svg: svg,
-                sig: JSON.stringify([snap.sig, alpha, clip, svg]) });
-            return;
-        }
-        if (el.tagName === 'CANVAS')
-        {
-            out.push({ key: snap.key, kind: 'canvas', el: el, rect: r, alpha: alpha,
-                clip: clip, box: box,
-                sig: JSON.stringify([[r.x, r.y, r.w, r.h], alpha, clip, this._hudCanvasEpoch || 0]) });
-            return;
-        }
-        if (snap.visible)
-        {
-            out.push({ key: snap.key, kind: 'node', el: el, s: s, rect: r, text: snap.text,
-                tag: el.tagName, alpha: alpha, clip: clip, box: box,
-                sig: JSON.stringify([snap.sig, alpha, clip]) });
-        }
-        this.hudPseudoOp(el, '::before', alpha, clip, out);
-        for (var i = 0; i < el.children.length; i++)
-        {
-            this.hudCollect(el.children[i], { alpha: alpha, clip: clip }, out);
-        }
-        this.hudCollectScrollbar(el, alpha, clip, out);
-        this.hudPseudoOp(el, '::after', alpha, clip, out);
-    };
-
-    /* 局部失效：只丢变化元素及其子树的快照，不清整帧缓存。 */
-    App.prototype.hudInvalidateSubtree = function (el)
-    {
-        if (!el || el.nodeType !== 1) { return; }
-        var base = el.__hudKey;
-        if (base && this._hudSnap)
-        {
-            delete this._hudSnap[base];
-            delete this._hudSnap[base + '::before'];
-            delete this._hudSnap[base + '::after'];
-        }
-        for (var i = 0; i < el.children.length; i++)
-        {
-            this.hudInvalidateSubtree(el.children[i]);
-        }
-    };
-
-    /* 把观察器记录转成快照失效；根类变化走整帧失效，其余只丢对应子树。 */
-    App.prototype.hudApplyMutations = function (muts, noSchedule)
-    {
-        var hud = document.getElementById('hud');
-        var gl = document.getElementById('gl');
-        var full = false;
-        for (var i = 0; i < muts.length; i++)
-        {
-            var m = muts[i];
-            var t = m.target;
-            if (m.type === 'characterData' && t.parentNode) { t = t.parentNode; }
-            if (!t || t === hud || t === gl || t.id === 'seg-overlay') { continue; }
-            if (t === document.documentElement || t === document.body)
-            {
-                full = true;   // 主题类/拖拽状态影响大量样式
-                continue;
-            }
-            if (m.type === 'childList')
-            {
-                for (var a = 0; a < m.addedNodes.length; a++)
-                {
-                    this.hudInvalidateSubtree(m.addedNodes[a]);
-                }
-                for (var r = 0; r < m.removedNodes.length; r++)
-                {
-                    this.hudInvalidateSubtree(m.removedNodes[r]);
-                }
-            }
-            if (t.nodeType === 1) { this.hudInvalidateSubtree(t); }
-            /* 子树内容变化会改变【祖先】的布局（rect/滚动高度）：
-             * 典型如选点表 tbody.innerHTML 替换后，.pick-table-body 的高度变了，
-             * 但它没有自己的 mutation —— 旧的 rect 快照残留，收集时用旧矩形做裁剪，
-             * 新增的行被整批裁掉（弹窗只剩前几行 + 底栏悬空）。这里把祖先链的
-             * 自身快照一并失效（只删快照不递归，代价是链长级别的）。 */
-            var up = t.parentNode;
-            var areaEl = document.getElementById('view-area');
-            while (up && up !== areaEl && up !== document.documentElement && up !== document.body)
-            {
-                var ub = up.__hudKey;
-                if (ub && this._hudSnap)
-                {
-                    delete this._hudSnap[ub];
-                    delete this._hudSnap[ub + '::before'];
-                    delete this._hudSnap[ub + '::after'];
-                }
-                up = up.parentNode;
-            }
-        }
-        if (full) { this._hudCacheDirty = true; }
-        if (!noSchedule) { this.scheduleHud(); }
-    };
-
-    App.prototype.invalidateHud = function ()
-    {
-        if (!this._hudReady) { return; }
-        this._hudCacheDirty = true;   // 主题/视口尺寸等全局变化才走整帧失效
-        this.scheduleHud();
-    };
-
-    /* 标签 DOM 已在同帧更新完：立即绘制 HUD，取消待执行的 rAF，避免落后一帧。 */
-    App.prototype.renderHudNow = function ()
-    {
-        if (!this._hudReady) { return; }
-        if (this._hudRaf)
-        {
-            if (global.cancelAnimationFrame) { global.cancelAnimationFrame(this._hudRaf); }
-            this._hudRaf = 0;
-        }
-        /* 先消费这一帧已发生的 DOM 变化，再读快照，避免拿到旧比例尺/旧标签 */
-        if (this._hudMO && this._hudMO.takeRecords)
-        {
-            var pending = this._hudMO.takeRecords();
-            if (pending.length) { this.hudApplyMutations(pending, true); }
-        }
-        this.drawHud();
-    };
-
-    /* 只合并非跟帧事件的绘制节奏。 */
-    App.prototype.scheduleHud = function ()
-    {
-        if (!this._hudReady || this._hudRaf) { return; }
-        var self = this;
-        this._hudRaf = global.requestAnimationFrame(function ()
-        {
-            self._hudRaf = 0;
-            self.drawHud();
-        });
-    };
-
-    /* 后台标签页的 rAF 会被暂停甚至丢弃：若 _hudRaf 停在非零，
-     * 之后所有 scheduleHud 都会被去重吞掉、HUD 永久停在旧画面。
-     * 页面恢复时强制清掉挂起的 rAF 并重绘一次。 */
-    App.prototype.onHudVisibility = function ()
-    {
-        if (document.hidden)
-        {
-            if (this._hudRaf && global.cancelAnimationFrame)
-            {
-                global.cancelAnimationFrame(this._hudRaf);
-            }
-            this._hudRaf = 0;
-        }
-        else if (this._hudReady)
-        {
-            this._hudRaf = 0;
-            this.invalidateHud && this.invalidateHud();
-            this.renderHudNow();
-        }
-    };
-
-    /* DOM 变化自动失效样式/布局快照；滚动不改变 DOM，需显式失效。 */
-    App.prototype.initHud = function ()
-    {
-        var area = document.getElementById('view-area');
-        var hud = document.getElementById('hud');
-        if (!area || !hud) { return; }
-        area.classList.add('hud-mode');
-        var self = this;
-        this._hudSnap = Object.create(null);
-        this._hudOps = [];
-        this._hudCacheDirty = true;
-        this._hudCanvasEpoch = 0;
-        this._hudKeySeq = 0;
-
-        /* 后台 rAF 停发兜底 */
-        document.addEventListener('visibilitychange', function () { self.onHudVisibility(); });
-
-        var pickbar = document.getElementById('pickbar');
-        if (pickbar)
-        {
-            pickbar.addEventListener('scroll', function () { self.invalidateHud(); });
-        }
-        /* 配准表格是动态创建的，初始化时还不存在；
-         * scroll 不冒泡，但 capture 阶段能捕获后代滚动事件。 */
-        area.addEventListener('scroll', function () { self.invalidateHud(); }, true);
-
-        if (global.MutationObserver)
-        {
-            this._hudMO = new global.MutationObserver(function (muts)
-            {
-                self.hudApplyMutations(muts, false);
-            });
-            this._hudMO.observe(area, { subtree: true, attributes: true, childList: true,
-                characterData: true, attributeFilter: ['style', 'class', 'id'] });
-            this._hudMO.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
-            this._hudMO.observe(document.body, { attributes: true, attributeFilter: ['class'] });
-        }
-        if (global.ResizeObserver)
-        {
-            this._hudRO = new global.ResizeObserver(function () { self.invalidateHud(); });
-            this._hudRO.observe(area);
-        }
-        this.drawHud();
-    };
-
     /* ---------------- 截图 ---------------- */
-    /* 生成 WebGL 画布的位图快照（含双窗分隔线的主题色填充）。
-     * 静默截图以此为底图，再叠加 HUD canvas。
-     * 双窗分隔线是 DOM 元素，直接截 canvas 截不到，故在这里手工补上；
-     * hud-mode 下 HUD 也会画分隔线（同位置同色，叠加无视觉差异）。 */
+    /* 生成 WebGL 画布快照，双窗分隔线在 DOM 栅格化层绘制。 */
     App.prototype.grabImage = function ()
     {
         var src = this.canvas;
@@ -4799,52 +3518,185 @@
         return out;
     };
 
-    /* 静默像素级截图：视口 HUD 已 canvas 化，截图 = 合成 WebGL + HUD。
-     * 纯本地 canvas 合成，无需屏幕捕获授权，输出即屏幕上看到的像素。 */
+    /* 把计算样式逐项写到克隆节点，foreignObject 不会解析外部 CSS。 */
+    function domRasterCopyStyle(cs, dst)
+    {
+        for (var i = 0; i < cs.length; i++)
+        {
+            var prop = cs[i];
+            if (prop === 'content') { continue; }
+            try { dst.style.setProperty(prop, cs.getPropertyValue(prop)); }
+            catch (e) { /* 忽略不可写属性 */ }
+        }
+    }
+
+    /* 伪元素无法随 DOM 克隆，转成真实节点参与栅格化。 */
+    function domRasterPseudo(el, pseudo)
+    {
+        var cs = global.getComputedStyle(el, pseudo);
+        var content = String(cs.content || '');
+        if (!content || content === 'none' || content === 'normal' || cs.display === 'none') { return null; }
+        var span = document.createElement('span');
+        span.setAttribute('data-domraster-pseudo', pseudo);
+        domRasterCopyStyle(cs, span);
+        if (content.length >= 2 && content.charAt(0) === '"' && content.charAt(content.length - 1) === '"')
+        {
+            span.textContent = content.slice(1, -1);
+        }
+        span.style.pointerEvents = 'none';
+        return span;
+    }
+
+    /* 递归复制节点：canvas 转位图，伪元素转真实节点。 */
+    function domRasterPrepare(src, dst)
+    {
+        if (src.tagName === 'CANVAS')
+        {
+            var img = document.createElement('img');
+            domRasterCopyStyle(global.getComputedStyle(src), img);
+            img.setAttribute('width', src.width);
+            img.setAttribute('height', src.height);
+            try { img.src = src.toDataURL('image/png'); } catch (e) { /* 保留空图 */ }
+            if (dst.parentNode) { dst.parentNode.replaceChild(img, dst); }
+            return;
+        }
+
+        domRasterCopyStyle(global.getComputedStyle(src), dst);
+        var kids = Array.prototype.slice.call(src.children);
+        for (var i = 0; i < kids.length && i < dst.children.length; i++)
+        {
+            domRasterPrepare(kids[i], dst.children[i]);
+        }
+        var before = domRasterPseudo(src, '::before');
+        if (before && dst.insertBefore) { dst.insertBefore(before, dst.firstChild); }
+        var after = domRasterPseudo(src, '::after');
+        if (after && dst.appendChild) { dst.appendChild(after); }
+    }
+
+    function domRasterOverlay(area, done)
+    {
+        var dpr = global.MV && global.MV.app ? (global.MV.app.dpr || 1) : 1;
+        var ar = area.getBoundingClientRect();
+        var w = Math.round(ar.width), h = Math.round(ar.height);
+        var root = document.createElement('div');
+        root.setAttribute('xmlns', 'http://www.w3.org/1999/xhtml');
+        root.style.cssText = 'position:relative;left:0;top:0;width:' + w + 'px;height:' + h + 'px;overflow:hidden;';
+
+        for (var i = 0; i < area.children.length; i++)
+        {
+            var child = area.children[i];
+            if (child.id === 'gl') { continue; }
+            var clone = child.cloneNode(true);
+            root.appendChild(clone);
+            domRasterPrepare(child, clone);
+        }
+
+        var xml = new global.XMLSerializer().serializeToString(root);
+        var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="' + w + '" height="' + h + '">' +
+            '<foreignObject width="100%" height="100%">' + xml + '</foreignObject></svg>';
+        var url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+        var img = new global.Image();
+        img.onload = function ()
+        {
+            var cv = null;
+            try
+            {
+                cv = document.createElement('canvas');
+                cv.width = Math.round(w * dpr);
+                cv.height = Math.round(h * dpr);
+                var g = cv.getContext('2d');
+                g.setTransform(dpr, 0, 0, dpr, 0, 0);
+                g.drawImage(img, 0, 0, w, h);
+            }
+            catch (e)
+            {
+                cv = null;
+                if (global.MV && global.MV.ui) { global.MV.ui.setInfo('截图栅格化失败：' + e.message, false, 'fail'); }
+            }
+            done(cv);
+        };
+        img.onerror = function ()
+        {
+            if (global.MV && global.MV.ui) { global.MV.ui.setInfo('截图栅格化失败：SVG 加载失败', false, 'fail'); }
+            done(null);
+        };
+        img.src = url;
+    }
+
+    /* 静默像素级截图：WebGL 底图 + DOM 覆盖层原生栅格化。 */
     App.prototype.screenshot = function ()
     {
-        var self = this;
         var stamp = new Date();
         var pad = function (n) { return (n < 10 ? '0' : '') + n; };
         var name = '3DViewer_' + stamp.getFullYear() + pad(stamp.getMonth() + 1) + pad(stamp.getDate()) +
             '_' + pad(stamp.getHours()) + pad(stamp.getMinutes()) + pad(stamp.getSeconds()) + '.png';
 
-        /* 与屏幕同帧：先刷新 WebGL 与 HUD */
+        /* 与屏幕同帧：刷新 WebGL 和 DOM 标签位置后截图。 */
         this.renderFrame();
         if (this.onAfterRender) { this.onAfterRender(); }
-        else if (this._hudReady) { this.renderHudNow(); }   /* 兜底：onAfterRender 内部已画 HUD */
 
         var src = this.grabImage();
-        var hud = document.getElementById('hud');
         var out = document.createElement('canvas');
         out.width = src.width;
         out.height = src.height;
         var g = out.getContext('2d');
-        g.drawImage(src, 0, 0);
-        if (hud && hud.width > 0 && hud.height > 0) { g.drawImage(hud, 0, 0, out.width, out.height); }
-
-        out.toBlob(function (blob)
+        var bg = this.settings.bg;
+        if (bg && bg.length === 3)
         {
-            if (!blob) { global.MV.ui.setInfo('截图失败：无法生成 PNG', false, 'fail'); return; }
-            var url = URL.createObjectURL(blob);
-            var a = document.createElement('a');
-            a.href = url; a.download = name;
-            document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            setTimeout(function () { URL.revokeObjectURL(url); }, 5000);
-            var msg = '已导出 ' + name + '（浏览器下载目录）';
-            var clip = global.navigator && global.navigator.clipboard;
-            if (global.ClipboardItem && clip && clip.write)
+            g.fillStyle = 'rgb(' + Math.round(bg[0] * 255) + ',' +
+                Math.round(bg[1] * 255) + ',' + Math.round(bg[2] * 255) + ')';
+        }
+        else
+        {
+            g.fillStyle = '#0d111a';
+        }
+        g.fillRect(0, 0, out.width, out.height);
+        g.drawImage(src, 0, 0);
+
+        var finish = function ()
+        {
+            out.toBlob(function (blob)
             {
-                clip.write([new global.ClipboardItem({ 'image/png': blob })]).then(function ()
+                if (!blob) { global.MV.ui.setInfo('截图失败：无法生成 PNG', false, 'fail'); return; }
+                var url = global.URL.createObjectURL(blob);
+                var a = document.createElement('a');
+                a.href = url; a.download = name;
+                document.body.appendChild(a); a.click(); document.body.removeChild(a);
+                global.setTimeout(function () { global.URL.revokeObjectURL(url); }, 5000);
+                var msg = '已导出 ' + name + '（浏览器下载目录）';
+                var clip = global.navigator && global.navigator.clipboard;
+                if (global.ClipboardItem && clip && clip.write)
                 {
-                    global.MV.ui.setInfo(msg + ' · 已复制到剪贴板');
-                }, function ()
-                {
-                    global.MV.ui.setInfo(msg + ' · 剪贴板不可用（file:// 需用 serve.bat 打开）');
-                });
-            }
-            else { global.MV.ui.setInfo(msg + ' · 当前环境不支持剪贴板'); }
-        }, 'image/png');
+                    clip.write([new global.ClipboardItem({ 'image/png': blob })]).then(function ()
+                    {
+                        global.MV.ui.setInfo(msg + ' · 已复制到剪贴板');
+                    }, function ()
+                    {
+                        global.MV.ui.setInfo(msg + ' · 剪贴板不可用（file:// 需用 serve.bat 打开）');
+                    });
+                }
+                else { global.MV.ui.setInfo(msg + ' · 当前环境不支持剪贴板'); }
+            }, 'image/png');
+        };
+
+        var area = document.getElementById('view-area');
+        if (!area) { finish(); return; }
+        area.classList.add('domraster-capture');
+        try
+        {
+            domRasterOverlay(area, function (overlay)
+            {
+                area.classList.remove('domraster-capture');
+                if (overlay) { g.drawImage(overlay, 0, 0, out.width, out.height); }
+                finish();
+            });
+        }
+        catch (e)
+        {
+            area.classList.remove('domraster-capture');
+            if (global.MV && global.MV.ui) { global.MV.ui.setInfo('截图失败：' + e.message, false, 'fail'); }
+            finish();
+        }
     };
 
     /* 统一的 Blob 下载：网页拿不到绝对路径，只能交给浏览器下载目录 */
@@ -5172,10 +4024,7 @@
         finally { this._inFrame = false; }
 
         /* 比例尺跟着视口走：相机移动、分栏拖动、窗口缩放都会经过这里 */
-        this.updateScaleHud();
-        /* HUD 不在这里每帧重绘：drawHud 含大量 getComputedStyle/getBoundingClientRect
-         * （强制同步布局），每帧调用会让拾取/拖动明显卡顿。改由 onAfterRender
-         * （uiFrameMarks，仅 dirty 帧）与非 dirty 变化点显式触发。 */
+        this.updateViewportScale();
     };
 
     /* 取 1 / 2 / 5 × 10^n 里最接近 v 的那个，用作"整"刻度值 */
@@ -5199,24 +4048,17 @@
         return v.toExponential(1);
     }
 
-    /* 亮出「像素尺寸」，3 秒后淡出。
-     *
-     * 只在**视口尺寸真正变化**时调用（resize）。到期判断放在每帧的
-     * updateScaleHud 里做，用时间戳而不是 setTimeout：
-     *   - resize 会连续触发（拖分栏、窗口缩放），定时器会被反复重置；
-     *   - 页面在后台时 setTimeout 可能被节流，时间戳不受影响。
-     * 旋转 / 缩放不改变视口尺寸，因此不会打扰。 */
+    /* 亮出像素尺寸，3 秒后由 updateViewportScale 按时间戳淡出。 */
     App.prototype.flashPixelSize = function ()
     {
-        if (!this._hud) { return; }
-
+        if (!this._viewportScale) { return; }
         var until = Date.now() + 3000;
-        for (var i = 0; i < this._hud.length; i++)
+        for (var i = 0; i < this._viewportScale.length; i++)
         {
-            var h = this._hud[i];
-            if (!h || !h.px) { continue; }
+            var h = this._viewportScale[i];
+            if (!h) { continue; }
             h.pxUntil = until;
-            h.px.classList.remove('is-off');
+            if (h.px) { h.px.classList.remove('is-off'); }
         }
     };
 
@@ -5232,122 +4074,93 @@
 
     /* 视口右下角：比例尺（当前缩放下 86 CSS px 对应的世界长度取整）+ 视口像素尺寸。
      * 双窗各一个、单窗只留左边那个；DOM 写入按值变化去重，避免每帧触发重排。 */
-    App.prototype.updateScaleHud = function ()
+    App.prototype.updateViewportScale = function ()
     {
-        if (!this._hud)
+        if (!this._viewportScale)
         {
-            this._hud = [
-                { box: document.getElementById('scale-hud-0'),
-                  bar: null, label: null, px: null, last: '' },
-                { box: document.getElementById('scale-hud-1'),
-                  bar: null, label: null, px: null, last: '' }
+            this._viewportScale = [
+                { box: document.getElementById('viewport-scale-0'), bar: null, label: null,
+                  px: document.getElementById('scale-px-0'),
+                  last: '', lastSize: '', pxUntil: 0, shown: false },
+                { box: document.getElementById('viewport-scale-1'), bar: null, label: null,
+                  px: document.getElementById('scale-px-1'),
+                  last: '', lastSize: '', pxUntil: 0, shown: false }
             ];
             for (var k = 0; k < 2; k++)
             {
-                var b = this._hud[k].box;
+                var b = this._viewportScale[k].box;
                 if (!b) { continue; }
-                this._hud[k].bar = b.querySelector('.hud-bar');
-                this._hud[k].label = b.querySelector('.hud-label');
-                this._hud[k].px = document.getElementById('scale-px-' + k);
+                this._viewportScale[k].bar = b.querySelector('.viewport-scale-bar');
+                this._viewportScale[k].label = b.querySelector('.viewport-scale-label');
             }
-
-            /* 首次建立时亮一次，让用户知道这里有尺寸信息 */
             this.flashPixelSize();
         }
 
         var dpr = this.dpr || 1;
-        var hudChanged = false;
 
         for (var i = 0; i < 2; i++)
         {
-            var h = this._hud[i];
+            var h = this._viewportScale[i];
             var v = this.views[i];
-            if (!h || !h.box || !v || !v.rect || !v.camera) { continue; }
+            if (!h || !v || !v.rect || !v.camera) { continue; }
 
             var r = v.rect;
-            /* 单窗时视图 1 的 rect 是 1×1 的占位，直接按"不可见"处理 */
             var show = (r.w > 8 && r.h > 8) && !(this.settings.singleView && i === 1);
             if (!show)
             {
-                if (h.last !== 'hidden')
+                if (h.shown)
                 {
-                    h.box.classList.add('hidden');
+                    if (h.box) { h.box.classList.add('hidden'); }
                     if (h.px) { h.px.classList.add('hidden'); }
-                    h.last = 'hidden';
-                    hudChanged = true;
+                    h.shown = false; h.last = 'hidden';
                 }
                 continue;
             }
-            if (h.last === 'hidden') { hudChanged = true; }
-            h.box.classList.remove('hidden');
+
             var wCss = r.w / dpr;
             var hCss = r.h / dpr;
-
-            if (h.px)
+            if (sizeChanged(h, wCss, hCss))
             {
-                h.px.classList.remove('hidden');
-
-                /* 视口尺寸一变就把到期时间推后 3 秒并亮起（拖分栏时持续显示） */
-                if (sizeChanged(h, wCss, hCss))
-                {
-                    h.pxUntil = Date.now() + 3000;
-                    h.px.classList.remove('is-off');
-                    hudChanged = true;
-                }
-                /* 到期隐藏；尺寸不再变化时 3 秒后走到这里 */
-                else if (h.pxUntil && Date.now() > h.pxUntil)
-                {
-                    h.px.classList.add('is-off');
-                    h.pxUntil = 0;
-                    hudChanged = true;
-                }
+                h.pxUntil = Date.now() + 3000;
+                if (h.px) { h.px.classList.remove('is-off'); }
+            }
+            else if (h.pxUntil && Date.now() > h.pxUntil)
+            {
+                h.pxUntil = 0;
+                if (h.px) { h.px.classList.add('is-off'); }
             }
 
-            /* 每 CSS 像素对应的世界长度：视口高 / (2·d·tan(fov/2))。
-             * 这是垂直于视线方向的比例，对透视相机足够准；
-             * 斜看时的透视缩短不参与计算，比例尺标注的是"屏幕尺度"。 */
             var cam = v.camera;
             var fov = cam.fov || 0.785;
             var pxPerUnit = hCss / (2 * Math.max(1e-6, cam.distance) * Math.tan(fov * 0.5));
-
-            var targetPx = 86;
-            var nice = niceLength(targetPx / pxPerUnit);
+            var nice = niceLength(86 / pxPerUnit);
             var barPx = Math.max(8, Math.round(nice * pxPerUnit));
-
             var labelTxt = fmtScaleLen(nice);
             var pxTxt = Math.round(wCss) + ' × ' + Math.round(hCss) + ' px';
-
-            /* 边距 14 CSS px；rect 是设备像素，换算成 CSS 像素。
-             * 比例尺贴**右下**，像素尺寸贴**左下**。 */
             var barLeft = Math.round((r.x + r.w) / dpr - 14);
             var barTop = Math.round((r.y + r.h) / dpr - 14);
             var pxLeft = Math.round(r.x / dpr + 14);
             var pxTop = Math.round((r.y + r.h) / dpr - 14);
 
-            /* 位置也纳入去重：每帧写 left/top 会触发样式重算，静止时不该有开销 */
             var key = barPx + '|' + labelTxt + '|' + pxTxt + '|' +
-                      barLeft + '|' + barTop + '|' + pxLeft + '|' + pxTop;
-
+                barLeft + '|' + barTop + '|' + pxLeft + '|' + pxTop + '|' + (h.pxUntil ? 1 : 0);
             if (h.last !== key)
             {
                 h.last = key;
-                h.bar.style.width = barPx + 'px';
-                h.label.textContent = labelTxt;
-                h.box.style.left = barLeft + 'px';
-                h.box.style.top = barTop + 'px';
+                if (h.box) { h.box.classList.remove('hidden'); }
+                if (h.bar) { h.bar.style.width = barPx + 'px'; }
+                if (h.label) { h.label.textContent = labelTxt; }
+                if (h.box) { h.box.style.left = barLeft + 'px'; h.box.style.top = barTop + 'px'; }
                 if (h.px)
                 {
+                    h.px.classList.remove('hidden');
                     h.px.textContent = pxTxt;
                     h.px.style.left = pxLeft + 'px';
                     h.px.style.top = pxTop + 'px';
                 }
-                hudChanged = true;
             }
+            h.shown = true;
         }
-
-        /* 比例尺变了就同帧消费 DOM 变更：等下一帧 rAF 会让 HUD 落后相机一格，
-         * 连续缩放时看起来就是新旧刻度叠在一起。 */
-        if (hudChanged && this._hudReady) { this.renderHudNow(); }
     };
 
     App.prototype.renderFrameInner = function ()
@@ -5413,7 +4226,7 @@
         /* 比例尺与像素尺寸每帧都要跟上（相机移动、分栏拖动）。
          * 而且"3 秒淡出"的到期判断也在这里 —— 画面静止时 renderFrame 不跑，
          * 靠它触发就永远等不到淡出。 */
-        this.updateScaleHud();
+        this.updateViewportScale();
 
         if (this.dirty)
         {
@@ -5510,15 +4323,13 @@
         /* 图层色跟着主题走：换到对应色卡的同索引位置。放在 CSS 变量生效之后。 */
         this.recolorLayers();
 
-        /* 范围条/标量条等 canvas 控件要随主题重画；延后到 rAF 与 HUD 合并为一帧一次。 */
-        var selfTheme = this;
+        /* 范围条/标量条等 canvas 控件随主题重画，延后到 rAF。 */
         global.requestAnimationFrame(function ()
         {
             if (global.MV.ui && global.MV.ui.renderProps)
             {
                 global.MV.ui.renderProps();
             }
-            if (selfTheme.scheduleHud) { selfTheme.scheduleHud(); }
         });
         try
         {
@@ -5527,8 +4338,6 @@
         catch (e) { /* file:// 下可能禁用 */ }
 
         this.markDirty();
-        /* HUD 颜色来自 computed style，主题切换后要重画；rAF 节流避免连点卡顿。 */
-        if (this.scheduleHud) { this.scheduleHud(); }
     };
 
     /* 配色方案（palette）：default / steel / emerald / amber / acc。
@@ -5564,7 +4373,7 @@
         this._syncCameraLock();
     };
 
-    /* 用户锁定：按钮与 L 共用；提示走状态栏，不进截图/HUD 合成。 */
+    /* 用户锁定：按钮与 L 共用；提示走状态栏，不进入截图。 */
     App.prototype.setUserViewLock = function (on)
     {
         var next = !!on;
@@ -5714,19 +4523,20 @@
              * 只在「没拖动过的单击」时做，避免旋转视角时不停 raycast。 */
             if (still && self.selectLayer)
             {
-                var hitSel = self.rayPick ? self.rayPick(d.sx, d.sy) : null;
-                var hitLayer = hitSel && hitSel.layer;
-                /* 点云用十字形判定，点在点之间的空白处不会命中；
-                 * 这种情形退回到「bbox 屏幕投影」宽松判定，
-                 * 保证用户点哪块数据就选中哪一层。 */
-                if (!hitLayer && self.pickLayerLoose)
-                {
-                    hitLayer = self.pickLayerLoose(d.sx, d.sy);
-                }
-                if (hitLayer && (!self.getSelected || self.getSelected() !== hitLayer))
-                {
-                    self.selectLayer(hitLayer.id);
-                }
+                Promise.resolve(self.rayPick ? self.rayPick(d.sx, d.sy) : null)
+                    .then(function (hitSel)
+                    {
+                        var hitLayer = hitSel && hitSel.layer;
+                        /* 点云十字判定落空时退回 bbox 投影，保证点哪块数据选哪层。 */
+                        if (!hitLayer && self.pickLayerLoose)
+                        {
+                            hitLayer = self.pickLayerLoose(d.sx, d.sy);
+                        }
+                        if (hitLayer && (!self.getSelected || self.getSelected() !== hitLayer))
+                        {
+                            self.selectLayer(hitLayer.id);
+                        }
+                    });
             }
             var wantPick = (e.ctrlKey || self.pickMode) && still && !self.suppressPick;
             if (wantPick)
@@ -5778,17 +4588,20 @@
             }
 
             // 双击模型表面 → 在该处重设旋转中心；双击空白 → 视图自适应
-            var hit = self.rayPick ? self.rayPick(e.clientX, e.clientY) : null;
-            if (hit)
-            {
-                self.views[self.viewIndexAt(e.clientX)].camera.target = hit.pos.slice();
-                self.markDirty();
-                global.MV.ui.setInfo('旋转中心已设为 (' +
-                    hit.pos[0].toFixed(2) + ', ' + hit.pos[1].toFixed(2) + ', ' +
-                    hit.pos[2].toFixed(2) + ')');
-                return;
-            }
-            self.fitView(self.viewIndexAt(e.clientX), true, null, FIT_TOKEN);
+            Promise.resolve(self.rayPick ? self.rayPick(e.clientX, e.clientY) : null)
+                .then(function (hit)
+                {
+                    if (hit)
+                    {
+                        self.views[self.viewIndexAt(e.clientX)].camera.target = hit.pos.slice();
+                        self.markDirty();
+                        global.MV.ui.setInfo('旋转中心已设为 (' +
+                            hit.pos[0].toFixed(2) + ', ' + hit.pos[1].toFixed(2) + ', ' +
+                            hit.pos[2].toFixed(2) + ')');
+                        return;
+                    }
+                    self.fitView(self.viewIndexAt(e.clientX), true, null, FIT_TOKEN);
+                });
         });
     };
 
@@ -5800,6 +4613,1942 @@
         if (global.MV.keys && global.MV.keys.init) { global.MV.keys.init(); }
     };
 
+
+    /* ---------------- algo 交互桥接（原 js/algo.js） ---------------- */
+    /* 裁剪 / 拾取状态 / Worker 桥接；纯算法在 algo.js。 */
+    (function (global)
+    {
+        'use strict';
+
+        global.MV = global.MV || {};
+
+        /* ---- 分层契约：本层不直接碰 UI，通过 app 注入的 hooks 通知 ---- */
+        var hooks = {
+            notify: function () {},
+            refreshTree: function () {},
+            refreshProps: function () {},
+            renderPickBar: function () {},
+            releaseGpu: function () {}, // 由上层释放某图层的显存（裁剪应用后回收源图层）
+            canvas: null,               // 由界面层提供，返回主 canvas
+            createOverlay: null,        // 由界面层创建裁剪选择框
+            syncSegButtons: null        // 由界面层同步裁剪按钮状态
+        };
+
+        function bindHooks(h)
+        {
+            if (!h) { return; }
+            // 遍历注入对象（而不是 hooks 自身），否则新增的 hook 永远进不来
+            for (var k in h)
+            {
+                if (typeof h[k] === 'function')
+                {
+                    hooks[k] = h[k];
+                }
+            }
+        }
+
+        /* ==================== 三维裁剪（原 segment.js） ==================== */
+
+        // ===== 功能开关：改 false 即整体关闭 =====
+        var ENABLE_SEGMENT = true;
+        if (!ENABLE_SEGMENT)
+        {
+            return;
+        }
+
+        var NS = 'http://www.w3.org/2000/svg';
+        var overlay = null;
+        var rectEl = null;
+        var polyEl = null;
+
+        var mode = null;          // 'rect' | 'poly' | null
+        var rect = null;          // {x0,y0,x1,y1}（CSS px，相对画布左上角）
+        var poly = [];            // [{x,y}] CSS px
+        var dragging = false;
+        var startPt = null;
+        var preview = null;       // { layer, seg, rem, planes } —— planes 记录每次追加的棱柱
+        var pendingAppend = false; // 等待用户框选「第二块」
+
+        function app()
+        {
+            return global.MV && global.MV.app;
+        }
+
+        function say(msg)
+        {
+            try
+            {
+                hooks.notify(msg);
+            }
+            catch (e)
+            {
+                /* ignore */
+            }
+        }
+
+        function toCanvasCSS(ev)
+        {
+            // canvas 由界面层提供（algo 不碰 DOM）
+            var cv = hooks.canvas ? hooks.canvas() : null;
+            if (!cv)
+            {
+                return { x: 0, y: 0 };
+            }
+            var r = cv.getBoundingClientRect();
+            return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+        }
+
+        function ensureOverlay()
+        {
+            if (overlay)
+            {
+                return overlay;
+            }
+            // 选择框由界面层创建（ui.createSegOverlay），algo 只拿引用做几何绘制
+            var made = hooks.createOverlay ? hooks.createOverlay() : null;
+            if (!made)
+            {
+                return null;
+            }
+            overlay = made.overlay;
+            rectEl = made.rect;
+            polyEl = made.poly;
+
+            bindEvents();
+            return overlay;
+        }
+
+        /* 选择框是否吃指针事件：
+         *   true  → 框选中，锁住相机（事件被 overlay 接走）
+         *   false → 选区已定，事件穿透到 canvas，可以自由转视角看高亮 */
+        function setOverlayInteractive(on)
+        {
+            if (!overlay)
+            {
+                return;
+            }
+            overlay.style.pointerEvents = on ? 'auto' : 'none';
+            overlay.style.cursor = on ? 'crosshair' : '';
+            if (hooks.cameraLock)
+            {
+                hooks.cameraLock(!!on);
+            }
+        }
+
+        function redrawShape()
+        {
+            if (!overlay)
+            {
+                return;
+            }
+            if (mode === 'rect' && rect)
+            {
+                var x = Math.min(rect.x0, rect.x1);
+                var y = Math.min(rect.y0, rect.y1);
+                rectEl.setAttribute('x', x);
+                rectEl.setAttribute('y', y);
+                rectEl.setAttribute('width', Math.abs(rect.x1 - rect.x0));
+                rectEl.setAttribute('height', Math.abs(rect.y1 - rect.y0));
+                rectEl.style.display = '';
+            }
+            else
+            {
+                rectEl.style.display = 'none';
+            }
+
+            if (mode === 'poly' && poly.length)
+            {
+                var pts = poly.map(function (p) { return p.x + ',' + p.y; }).join(' ');
+                polyEl.setAttribute('points', pts);
+                polyEl.style.display = '';
+            }
+            else
+            {
+                polyEl.style.display = 'none';
+            }
+        }
+
+        /* 只清「正在拖拽的临时形状」，不动已算出的 preview
+         * （preview 的清空由 setMode(null) / computePreview 的空结果 / applySplit 负责） */
+        function clearShape()
+        {
+            rect = null;
+            poly = [];
+            dragging = false;
+            if (rectEl) { rectEl.style.display = 'none'; }
+            if (polyEl) { polyEl.style.display = 'none'; }
+        }
+
+        /* ---------------- 模式切换 ---------------- */
+
+        function setMode(m)
+        {
+            // 幂等：已是目标模式则不变，避免重复点「矩形选择」清空已有选区或退出
+            if (mode === m)
+            {
+                return;
+            }
+            ensureOverlay();
+            mode = m;
+            if (typeof clipSeq === 'number') { clipSeq++; }
+
+            if (!m)
+            {
+                clearShape();
+                preview = null;
+                pendingAppend = false;
+                setOverlayInteractive(false);
+                var a0 = app();
+                if (a0 && a0.renderer)
+                {
+                    a0.renderer.setPreview(null);
+                    a0.markDirty();
+                }
+                syncButtons();
+                return;
+            }
+
+            var a = app();
+            if (!a)
+            {
+                return;
+            }
+            var layer = a.getSelected();
+            if (!layer)
+            {
+                // 未选中时自动选中第一个可见的可裁剪图层，降低使用门槛
+                // （不再要求用户先手动去场景树里点一下）
+                for (var i = 0; i < a.layers.length; i++)
+                {
+                    var cand = a.layers[i];
+                    if ((cand.kind === 'mesh' || cand.kind === 'points') && cand.visible !== false)
+                    {
+                        layer = cand;
+                        if (typeof a.selectLayer === 'function')
+                        {
+                            a.selectLayer(cand.id);
+                        }
+                        else
+                        {
+                            a.selectedId = cand.id;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!layer)
+            {
+                say('请先导入要裁剪的网格或点云');
+                mode = null;
+                syncButtons();
+                return;
+            }
+
+            clearShape();
+            setOverlayInteractive(true);
+            syncButtons();
+            say(m === 'rect'
+                ? '矩形选择：拖动框选（松手预览），再点「应用拆分」'
+                : '多边形选择：单击加点，双击闭合，再点「应用拆分」（Esc 取消）');
+        }
+
+        function syncButtons()
+        {
+            if (hooks.syncSegButtons)
+            {
+                hooks.syncSegButtons(mode, !!preview);
+            }
+            if (hooks.segState)
+            {
+                hooks.segState({
+                    visible: !!mode,
+                    mode: mode,
+                    hasPreview: hasPreview(),
+                    count: selectionCount(),
+                    canUndo: selectionCount() > 0,
+                    appending: pendingAppend
+                });
+            }
+        }
+
+        /* ---------------- 屏幕 → 世界 ---------------- */
+
+        function mvpOf(vi)
+        {
+            var a = app();
+            var v = a.views[vi];
+            var M = global.MV.math.Mat4;
+            var vm = new Float32Array(16);
+            var pm = new Float32Array(16);
+            var mvp = new Float32Array(16);
+            v.camera.viewMatrix(vm);
+            v.camera.projMatrix(pm, v.w / Math.max(v.h, 1));
+            M.multiply(mvp, pm, vm);
+            return mvp;
+        }
+
+        function projectIndex(mvp, rect, pos, i, out)
+        {
+            var o = i * 3;
+            var x = pos[o], y = pos[o + 1], z = pos[o + 2];
+            var cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
+            var cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
+            var cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
+            var cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
+            if (!(cw > 1e-6))
+            {
+                return false;
+            }
+            out[0] = rect.x + (cx / cw * 0.5 + 0.5) * rect.w;      // 设备像素
+            out[1] = rect.y + (0.5 - cy / cw * 0.5) * rect.h;
+            out[2] = cz / cw;
+            return true;
+        }
+
+        function cross2(ax, ay, bx, by, cx, cy)
+        {
+            return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+        }
+
+        /* 相邻重复点会让耳切产生退化三角形，闭合点也一并去掉 */
+        function cleanPolyPoints(pts)
+        {
+            var out = [];
+            for (var i = 0; i < pts.length; i++)
+            {
+                var p = pts[i];
+                var last = out[out.length - 1];
+                if (last && Math.abs(last.x - p.x) < 0.5 && Math.abs(last.y - p.y) < 0.5)
+                {
+                    continue;
+                }
+                out.push(p);
+            }
+            if (out.length > 1)
+            {
+                var first = out[0];
+                var end = out[out.length - 1];
+                if (Math.abs(first.x - end.x) < 0.5 && Math.abs(first.y - end.y) < 0.5)
+                {
+                    out.pop();
+                }
+            }
+            return out;
+        }
+
+        function pointInTri(px, py, a, b, c)
+        {
+            var EPS = 1e-6;
+            var c1 = cross2(a.x, a.y, b.x, b.y, px, py);
+            var c2 = cross2(b.x, b.y, c.x, c.y, px, py);
+            var c3 = cross2(c.x, c.y, a.x, a.y, px, py);
+            var neg = c1 < -EPS || c2 < -EPS || c3 < -EPS;
+            var pos = c1 > EPS || c2 > EPS || c3 > EPS;
+            return !(neg && pos);
+        }
+
+        /* 简单多边形耳切三角化：凹多边形拆成多块凸三角形，
+         * 每块仍转成棱柱半空间，保持选区与相机状态无关。 */
+        function triangulatePoly(pts)
+        {
+            var p = cleanPolyPoints(pts);
+            var n = p.length;
+            if (n < 3) { return []; }
+
+            var area = 0;
+            for (var i = 0; i < n; i++)
+            {
+                var q = p[(i + 1) % n];
+                area += p[i].x * q.y - q.x * p[i].y;
+            }
+            var idx = [];
+            for (var k = 0; k < n; k++) { idx.push(k); }
+            if (area < 0) { idx.reverse(); }
+
+            var triangles = [];
+            var guard = n * n;
+            while (idx.length > 3 && guard-- > 0)
+            {
+                var cut = false;
+                var len = idx.length;
+                for (var e = 0; e < len; e++)
+                {
+                    var ia = idx[(e - 1 + len) % len];
+                    var ib = idx[e];
+                    var ic = idx[(e + 1) % len];
+                    var a = p[ia], b = p[ib], c = p[ic];
+                    if (cross2(a.x, a.y, b.x, b.y, c.x, c.y) <= 1e-6) { continue; }
+
+                    var occupied = false;
+                    for (var j = 0; j < len; j++)
+                    {
+                        var k2 = idx[j];
+                        if (k2 === ia || k2 === ib || k2 === ic) { continue; }
+                        if (pointInTri(p[k2].x, p[k2].y, a, b, c))
+                        {
+                            occupied = true;
+                            break;
+                        }
+                    }
+                    if (occupied) { continue; }
+
+                    triangles.push([a, b, c]);
+                    idx.splice(e, 1);
+                    cut = true;
+                    break;
+                }
+                if (!cut) { break; }
+            }
+            if (idx.length === 3)
+            {
+                triangles.push([p[idx[0]], p[idx[1]], p[idx[2]]]);
+            }
+            return triangles;
+        }
+
+        /* 选择区域（CSS px）→ 统一为点数组 */
+        function selPoints()
+        {
+            if (mode === 'rect' && rect)
+            {
+                var x0 = Math.min(rect.x0, rect.x1), x1 = Math.max(rect.x0, rect.x1);
+                var y0 = Math.min(rect.y0, rect.y1), y1 = Math.max(rect.y0, rect.y1);
+                return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+            }
+            if (mode === 'poly' && poly.length >= 3)
+            {
+                return cleanPolyPoints(poly);
+            }
+            return null;
+        }
+
+        /* 三角形 → 过视点的棱柱平面（内侧 = dot(n,p) <= d） */
+        function prismPlanes(tri)
+        {
+            var V = global.MV.math.Vec3;
+            var a = app();
+            var vi = a.lastActiveView >= 0 ? a.lastActiveView : 0;
+            var cam = a.views[vi].camera;
+            var rect = a.views[vi].rect;
+            var dpr = a.dpr || 1;
+            var eye = cam.getPosition();
+            var b = cam.basis();
+            var tanH = Math.tan(cam.fov * 0.5);
+            var aspect = rect.w / Math.max(rect.h, 1);
+
+            function dirOf(p)
+            {
+                var nx = (p.x * dpr - rect.x) / Math.max(rect.w, 1) * 2 - 1;
+                var ny = 1 - (p.y * dpr - rect.y) / Math.max(rect.h, 1) * 2;
+                return V.normalize([
+                    b.forward[0] + b.right[0] * nx * tanH * aspect + b.up[0] * ny * tanH,
+                    b.forward[1] + b.right[1] * nx * tanH * aspect + b.up[1] * ny * tanH,
+                    b.forward[2] + b.right[2] * nx * tanH * aspect + b.up[2] * ny * tanH
+                ]);
+            }
+
+            var center = dirOf({
+                x: (tri[0].x + tri[1].x + tri[2].x) / 3,
+                y: (tri[0].y + tri[1].y + tri[2].y) / 3
+            });
+
+            var planes = [];
+            for (var i = 0; i < 3; i++)
+            {
+                var d0 = dirOf(tri[i]);
+                var d1 = dirOf(tri[(i + 1) % 3]);
+                var raw = V.cross(d0, d1);
+                var len = Math.sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
+                if (len < 1e-9) { return null; }
+                var n = [raw[0] / len, raw[1] / len, raw[2] / len];
+                // 内侧判据为 dot(n,p) <= d，n 必须指向三角形外侧
+                if (V.dot(n, center) > 0)
+                {
+                    n = [-n[0], -n[1], -n[2]];
+                }
+                planes.push({ n: n, d: V.dot(n, eye) });
+            }
+            return planes;
+        }
+
+        /* 一次框选 → 若干凸块；每块是一组三角棱柱平面 */
+        function selectionPieces(sel)
+        {
+            var tris = triangulatePoly(sel);
+            var pieces = [];
+            for (var i = 0; i < tris.length; i++)
+            {
+                var planes = prismPlanes(tris[i]);
+                if (planes) { pieces.push(planes); }
+            }
+            return pieces;
+        }
+
+        function insidePlanes(x, y, z, planes)
+        {
+            for (var p = 0; p < planes.length; p++)
+            {
+                var nm = planes[p].n;
+                if (nm[0] * x + nm[1] * y + nm[2] * z > planes[p].d)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /* 多块选区取并集：任意一块三角形棱柱命中即算选中 */
+        function insideRegions(x, y, z, regions)
+        {
+            for (var r = 0; r < regions.length; r++)
+            {
+                var pieces = regions[r];
+                for (var k = 0; k < pieces.length; k++)
+                {
+                    if (insidePlanes(x, y, z, pieces[k])) { return true; }
+                }
+            }
+            return false;
+        }
+
+        function bboxOf(pos)
+        {
+            return global.MV.algoCore.bboxOfPositions(pos);
+        }
+
+        /* 网格按棱柱选区拆分：按三角形「质心」整体判定归属，不做几何切割。
+         *
+         * 与逐平面裁剪 + 三角化的做法不同，这里原始三角形原样复制到 seg 或 rem 一侧：
+         *   - 顶点数恒等于 面数 × 3，拓扑完全不变，不会产生新的交点顶点；
+         *   - 代价是选区边界以三角形为粒度（边界处整片三角形归入某一侧）。
+         *
+         * regions 是一组框选块，每块含若干凸三角棱柱；质心命中任意一块即入选。
+         * 凹多边形已被拆成多块，因此不再受半平面交只能表示凸集的限制。 */
+        function splitMesh(layer, regions)
+        {
+            return global.MV.algoCore.splitMeshByRegions(layer, regions);
+        }
+
+        /* 按多块棱柱选区分类点（与网格共用同一套判定，避免屏幕投影误差） */
+        function splitPointsByRegions(layer, regions)
+        {
+            return global.MV.algoCore.splitPointsByRegions(layer, regions);
+        }
+
+        /* ---------------- 预览 ---------------- */
+
+        var clipSeq = 0;
+
+        function splitLayerAsync(layer, regions, seq)
+        {
+            var api = global.MV && global.MV.clipComputeAsync;
+            var fallback = function ()
+            {
+                return layer.kind === 'mesh'
+                    ? splitMesh(layer, regions)
+                    : splitPointsByRegions(layer, regions);
+            };
+            if (!api) { return Promise.resolve(fallback()); }
+            return api(layer, regions).then(function (res)
+            {
+                if (seq !== clipSeq || !res) { return null; }
+                return res;
+            }, function ()
+            {
+                return seq === clipSeq ? fallback() : null;
+            });
+        }
+
+        function computePreview()
+        {
+            if (pendingAppend)
+            {
+                doAppend();
+                return;
+            }
+
+            var a = app();
+            var layer = a.getSelected();
+            if (!layer)
+            {
+                say('请先选中要编辑的图层');
+                return;
+            }
+
+            var sel = selPoints();
+            if (!sel)
+            {
+                say('选区太小或未完成');
+                return;
+            }
+
+            var pieces = selectionPieces(sel);
+            if (!pieces.length)
+            {
+                say('选区太小或未完成');
+                return;
+            }
+            var regions = [pieces];
+            var seq = ++clipSeq;
+            say('正在计算预览…');
+
+            splitLayerAsync(layer, regions, seq).then(function (res)
+            {
+                if (!res || seq !== clipSeq) { return; }
+
+                if (!res.seg.positions.length)
+                {
+                    say('选区内没有数据，请重新框选');
+                    a.renderer.setPreview(null);
+                    a.markDirty();
+                    preview = null;
+                    syncButtons();
+                    return;
+                }
+
+                preview = { layer: layer, seg: res.seg, rem: res.rem, regions: regions };
+
+                // 点云：预览只用状态栏数字，不做 GPU 高亮（点云预览与属性状态易冲突）
+                refreshPreviewVisual();
+                clearShape();
+                setOverlayInteractive(false);
+                syncButtons();
+
+                var segCount = res.seg.positions.length / 3;
+                var remCount = res.rem.positions.length / 3;
+                say('预览：选区 ' + (res.seg.kind === 'mesh'
+                    ? (segCount / 3).toFixed(0) + ' 面'
+                    : segCount + ' 点') +
+                    '，剩余 ' + (res.seg.kind === 'mesh'
+                        ? (remCount / 3).toFixed(0) + ' 面'
+                        : remCount + ' 点') +
+                    ' — 点「应用拆分」生成图层');
+            });
+        }
+
+        /* ---------------- 追加选区 / 撤销 ---------------- */
+
+        /* 两个 mesh 顶点数组拼接（seg 累积用） */
+        function concatMesh(a, b)
+        {
+            var n1 = a.positions.length;
+            var n2 = b.positions.length;
+            var out = new Float32Array(n1 + n2);
+            out.set(a.positions, 0);
+            out.set(b.positions, n1);
+            return {
+                kind: 'mesh',
+                positions: out,
+                count: (n1 + n2) / 9,
+                format: a.format || b.format || 'MESH'
+            };
+        }
+
+        /* 拓扑级合并：把多个同类 data 合成一个 data 对象。
+         * mesh 走 soup 路线：直接拼角点表，不保留各自的 uniqVerts/remap，
+         * 由 createLayer 的 analyzeMesh 统一焊接、重建全局索引（避免索引偏移错误）。
+         * points 按点序拼属性；scalars 同名同长度才合并。
+         * 返回 null 表示类型不一致或数据不完整。 */
+        function mergeData(list)
+        {
+            if (!list || list.length < 2) { return null; }
+            var kind = list[0].kind;
+            if (kind !== 'mesh' && kind !== 'points') { return null; }
+            for (var i = 1; i < list.length; i++)
+            {
+                if (list[i].kind !== kind) { return null; }
+            }
+
+            /* mesh 合并的关键：**不能跨层焊接**。
+             * 若把各层 soup 拼起来后交给 createLayer 的 analyzeMesh，
+             * 空间上重合/接近的顶点（两个物体贴合处）会被焊成一个 → 边界消失、粘连。
+             *
+             * 做法：每层取自己的 {顶点表, 面索引}，顶点表按偏移拼接成全局 uniqVerts，
+             * 面索引加偏移拼成 remap；直接产出这两个字段，createLayer 便跳过 analyzeMesh。
+             * 各层内部原有的焊接保留，层与层之间绝不合并顶点。 */
+            function tableOf(d)
+            {
+                if (d.uniqVerts && d.remap)
+                {
+                    return { verts: d.uniqVerts, idx: d.remap };
+                }
+                if (d.indexed && d.indices && d.positions)
+                {
+                    return { verts: d.positions, idx: d.indices };
+                }
+                /* 纯 soup：顶点表就是角点表，索引为恒等（不焊接） */
+                var n = Math.floor(d.positions.length / 3);
+                var eidx = new Uint32Array(n);
+                for (var e = 0; e < n; e++) { eidx[e] = e; }
+                return { verts: d.positions, idx: eidx };
+            }
+
+            var out = {
+                kind: kind,
+                format: kind === 'mesh' ? 'MESH' : 'POINTS',
+                merged: true
+            };
+
+            if (kind === 'mesh')
+            {
+                var tables = [];
+                var uvFloats = 0, idxCount = 0;
+                for (var p = 0; p < list.length; p++)
+                {
+                    var d = list[p];
+                    if (!d || !d.positions) { return null; }
+                    var tb = tableOf(d);
+                    tables.push(tb);
+                    uvFloats += tb.verts.length;
+                    idxCount += tb.idx.length;
+                }
+                var uv = new Float32Array(uvFloats);
+                var rm = new Uint32Array(idxCount);
+                var uoff = 0, ioff = 0, vbase = 0;
+                for (var q = 0; q < tables.length; q++)
+                {
+                    uv.set(tables[q].verts, uoff);
+                    var tq = tables[q].idx;
+                    for (var ri = 0; ri < tq.length; ri++) { rm[ioff + ri] = tq[ri] + vbase; }
+                    uoff += tables[q].verts.length;
+                    ioff += tq.length;
+                    vbase += tables[q].verts.length / 3;
+                }
+                out.uniqVerts = uv;
+                out.remap = rm;
+                out.vertCount = Math.floor(uv.length / 3);
+                out.count = Math.floor(rm.length / 3);
+                /* 不设 indexed/indices：uploadLayer 回退会用 buildIndexed(positions, false)
+                 * 得到恒等索引配 soup，渲染与导出各自用自己的配套表，互不干扰。 */
+
+                /* positions 保留为 soup（STL 导出按 soup 读 positions） */
+                var pos2 = new Float32Array(rm.length * 3);
+                for (var pi = 0; pi < rm.length; pi++)
+                {
+                    var s = rm[pi] * 3, t = pi * 3;
+                    pos2[t] = uv[s]; pos2[t + 1] = uv[s + 1]; pos2[t + 2] = uv[s + 2];
+                }
+                out.positions = pos2;
+            }
+            else
+            {
+                var ptFloats = 0;
+                for (var pp = 0; pp < list.length; pp++)
+                {
+                    if (!list[pp] || !list[pp].positions) { return null; }
+                    ptFloats += list[pp].positions.length;
+                }
+                var posP = new Float32Array(ptFloats);
+                var poff = 0;
+                for (var pq = 0; pq < list.length; pq++)
+                {
+                    posP.set(list[pq].positions, poff);
+                    poff += list[pq].positions.length;
+                }
+                out.positions = posP;
+                out.count = Math.floor(posP.length / 3);
+            }
+
+            /* 按点序拼接的属性数组（长度必须与 positions/3 对应的顶点数一致时才拼） */
+            function concatAttr(name, stride)
+            {
+                var srcs = [];
+                var need = 0;
+                for (var a = 0; a < list.length; a++)
+                {
+                    var arr = list[a][name];
+                    if (!arr) { return; }
+                    srcs.push(arr);
+                    need += arr.length;
+                }
+                var tgt = new Float32Array(need);
+                var o = 0;
+                for (var b = 0; b < srcs.length; b++) { tgt.set(srcs[b], o); o += srcs[b].length; }
+                out[name] = tgt;
+            }
+            /* mesh 的属性数组按各层自己的顶点表组织，而合并后的 positions 是 soup
+             * （角点表），长度口径不同——强行拼会越界。丢弃这些属性，由渲染层用默认值；
+             * 几何拓扑本身完整，配准/导出不受影响。点云按点序组织，可安全拼接。 */
+            if (kind === 'points')
+            {
+                concatAttr('normals', 3);
+                concatAttr('colors', 3);
+            }
+
+            /* tags：按点序（长度 = 顶点数），仅点云 */
+            var tagsOk = kind === 'points' && list.every(function (d)
+                { return !!d.tags && d.tags.length === d.count; });
+            if (tagsOk)
+            {
+                var tg = new (list[0].tags.constructor)(list.reduce(function (s, d) { return s + d.tags.length; }, 0));
+                var to = 0;
+                for (var t = 0; t < list.length; t++) { tg.set(list[t].tags, to); to += list[t].tags.length; }
+                out.tags = tg;
+            }
+
+            /* scalars：仅当所有层都含同名标量才合并 */
+            var firstSc = kind === 'points' ? list[0].scalars : null;
+            if (firstSc && firstSc.length)
+            {
+                var okSc = true;
+                for (var s0 = 1; s0 < list.length; s0++)
+                {
+                    var ss = list[s0].scalars;
+                    if (!ss || ss.length !== firstSc.length) { okSc = false; break; }
+                    for (var si = 0; si < firstSc.length; si++)
+                    {
+                        if (!ss[si] || ss[si].name !== firstSc[si].name) { okSc = false; break; }
+                    }
+                    if (!okSc) { break; }
+                }
+                if (okSc)
+                {
+                    out.scalars = firstSc.map(function (sc, si)
+                    {
+                        var vals = [];
+                        var mn = Infinity, mx = -Infinity;
+                        for (var k = 0; k < list.length; k++)
+                        {
+                            var v = list[k].scalars[si].values;
+                            for (var vi = 0; vi < v.length; vi++)
+                            {
+                                vals.push(v[vi]);
+                                if (v[vi] < mn) { mn = v[vi]; }
+                                if (v[vi] > mx) { mx = v[vi]; }
+                            }
+                        }
+                        return { name: sc.name, values: vals, min: mn, max: mx };
+                    });
+                }
+            }
+
+            /* bbox 合并 */
+            var bb = list[0].bbox;
+            if (bb && bb.min && bb.max)
+            {
+                out.bbox = { min: bb.min.slice(), max: bb.max.slice() };
+                for (var bi = 1; bi < list.length; bi++)
+                {
+                    var b2 = list[bi].bbox;
+                    if (!b2) { continue; }
+                    for (var c = 0; c < 3; c++)
+                    {
+                        if (b2.min[c] < out.bbox.min[c]) { out.bbox.min[c] = b2.min[c]; }
+                        if (b2.max[c] > out.bbox.max[c]) { out.bbox.max[c] = b2.max[c]; }
+                    }
+                }
+            }
+            return out;
+        }
+
+        function hasPreview()
+        {
+            return !!(preview && preview.seg && preview.seg.positions.length);
+        }
+
+        /* 预览高亮的显示开关（编辑栏上的「预览」按钮） */
+        var previewVisible = true;
+
+        /* 所有预览高亮的刷新都走这里，保证「隐藏」状态下不会被其它操作意外点亮 */
+        function refreshPreviewVisual()
+        {
+            var a = app();
+            if (!a || !a.renderer)
+            {
+                return;
+            }
+            if (previewVisible && preview && preview.seg &&
+                preview.seg.positions && preview.seg.positions.length)
+            {
+                var L = preview.layer || {};
+                a.renderer.setPreview({
+                    kind: preview.seg.kind,
+                    positions: preview.seg.positions,
+                    seg: preview.seg,
+                    rem: preview.rem,
+                    layerId: L.id,
+                    color: L.colorRgb,
+                    backColor: L.backColorRgb,
+                    shade: L.shadeMode
+                });
+            }
+            else
+            {
+                a.renderer.setPreview(null);
+            }
+            a.markDirty();
+        }
+
+        function togglePreview()
+        {
+            previewVisible = !previewVisible;
+            refreshPreviewVisual();
+            syncButtons();
+            say(previewVisible ? '预览：显示' : '预览：已隐藏');
+        }
+
+        function selectionCount()
+        {
+            return preview && preview.regions ? preview.regions.length : 0;
+        }
+
+        /* 「继续裁剪」：进入等待第二次框选的状态（不动当前选区） */
+        function beginAppend()
+        {
+            if (!preview)
+            {
+                say('请先框选一块，再点「继续裁剪」');
+                return;
+            }
+            if (preview.layer.kind !== 'mesh')
+            {
+                say('点云暂不支持追加选区，请应用后重新框选');
+                return;
+            }
+
+            pendingAppend = true;
+            clearShape();
+            setOverlayInteractive(true);     // 追加时重新锁相机等第二次框选
+            syncButtons();
+            say('追加选区：再框一块，会并入当前选区（重叠部分不重复计入）');
+        }
+
+        /* 真正追加：只对「剩余部分」再裁，天然不会重复 */
+        function doAppend()
+        {
+            var sel = selPoints();
+            if (!sel)
+            {
+                say('选区太小或未完成');
+                pendingAppend = false;
+                syncButtons();
+                return;
+            }
+
+            var pieces = selectionPieces(sel);
+            if (!pieces.length)
+            {
+                say('选区太小或未完成');
+                pendingAppend = false;
+                syncButtons();
+                return;
+            }
+
+            var pseudo = {
+                kind: 'mesh',
+                data: { positions: preview.rem.positions, format: preview.layer.data.format }
+            };
+            var seq = ++clipSeq;
+            say('正在计算追加选区…');
+
+            splitLayerAsync(pseudo, [pieces], seq).then(function (r)
+            {
+                if (!r || seq !== clipSeq) { return; }
+                pendingAppend = false;
+
+                if (!r.seg.positions.length)
+                {
+                    say('追加区域内没有数据，选区保持 ' + selectionCount() + ' 块');
+                    syncButtons();
+                    return;
+                }
+
+                preview.seg = concatMesh(preview.seg, r.seg);
+                preview.rem = r.rem;
+                preview.regions.push(pieces);
+
+                refreshPreviewVisual();
+                clearShape();
+                setOverlayInteractive(false);
+                syncButtons();
+                say('已追加：选区 ' + (preview.seg.positions.length / 9).toFixed(0) +
+                    ' 面（' + preview.regions.length + ' 块）');
+            });
+        }
+
+        /* 撤销一步：弹出最后一块选区，从原始数据重放剩下的 */
+        function undoSelection()
+        {
+            if (!preview || !preview.regions || !preview.regions.length)
+            {
+                return;
+            }
+
+            preview.regions.pop();
+            pendingAppend = false;
+
+            var layer = preview.layer;
+            var seg = null;
+            var srcD = layer.data;
+            var rem = {
+                positions: srcD.uniqVerts || srcD.positions,
+                remap: srcD.remap || null,
+                count: srcD.count,
+                vertCount: srcD.vertCount,
+                format: srcD.format
+            };
+            var regions = preview.regions.slice();
+            var seq = ++clipSeq;
+            say('正在重算撤销…');
+
+            function step(i)
+            {
+                if (seq !== clipSeq) { return; }
+                if (i >= regions.length)
+                {
+                    var a = app();
+                    if (!seg)
+                    {
+                        preview = null;
+                        a.renderer.setPreview(null);
+                        a.markDirty();
+                        syncButtons();
+                        say('已撤销到空选区');
+                        return;
+                    }
+                    preview.seg = seg;
+                    preview.rem = rem;
+                    refreshPreviewVisual();
+                    syncButtons();
+                    say('已撤销一步，剩 ' + regions.length + ' 块 · ' +
+                        (seg.positions.length / 9).toFixed(0) + ' 面');
+                    return;
+                }
+
+                splitLayerAsync({
+                    kind: 'mesh',
+                    data: { positions: rem.positions, remap: rem.remap || null,
+                        count: rem.count || 0, format: layer.data.format }
+                }, [regions[i]], seq).then(function (r)
+                {
+                    if (!r || seq !== clipSeq) { return; }
+                    seg = seg ? concatMesh(seg, r.seg) : r.seg;
+                    rem = r.rem;
+                    step(i + 1);
+                });
+            }
+            step(0);
+        }
+
+        /* ---------------- 应用 ---------------- */
+
+        function applySplit()
+        {
+            var tSplit = global.MV.ui.nowMs();
+            if (!preview)
+            {
+                say('还没有可应用的预览');
+                return;
+            }
+
+            var a = app();
+            var src = preview.layer;
+            var seg = preview.seg;
+            var rem = preview.rem;
+
+            if (!seg.positions.length || !rem.positions.length)
+            {
+                say('拆分结果为空，请调整选区');
+                return;
+            }
+
+            seg.bbox = bboxOf(seg.positions);
+            rem.bbox = bboxOf(rem.positions);
+
+            var key = src.name + '|' + Date.now();
+            var lSeg = a.createLayer(src.name + '_segmented', src.slot, seg, key + '|seg');
+            var lRem = a.createLayer(src.name + '_remaining', src.slot, rem, key + '|rem');
+            lSeg.parentId = src.id;      // 结果挂到源图层的下一级
+            lRem.parentId = src.id;
+
+            a.renderer.uploadLayer(lSeg);
+            a.renderer.uploadLayer(lRem);
+            a.layers.push(lSeg);
+            a.layers.push(lRem);
+
+            src.visible = false;
+
+            // 源图层已隐藏且不再参与渲染：释放其显存（data 仍在内存，重新勾选会自动重建）
+            if (hooks.releaseGpu) { hooks.releaseGpu(src); }
+
+            a.selectedId = lSeg.id;
+            if (typeof clipSeq === 'number') { clipSeq++; }
+            a.renderer.setPreview(null);
+            preview = null;
+            pendingAppend = false;
+            setOverlayInteractive(false);
+
+            hooks.refreshTree();
+            hooks.refreshProps();
+            a.markDirty();
+            setMode(null);
+            say('已拆分：' + lSeg.name + ' / ' + lRem.name + '（原图层已隐藏）');
+
+            var totalV = seg.positions.length + rem.positions.length;
+            var keepPct = totalV > 0 ? Math.round(seg.positions.length * 100 / totalV) : 0;
+            global.MV.ui.logTiming('裁剪拆分', global.MV.ui.nowMs() - tSplit, '保留 ' + keepPct + '%');
+        }
+
+        /* ---------------- 事件 ---------------- */
+
+        function bindEvents()
+        {
+            overlay.addEventListener('pointerdown', function (ev)
+            {
+                if (!mode)
+                {
+                    return;
+                }
+                ev.preventDefault();
+                var p = toCanvasCSS(ev);
+
+                if (mode === 'rect')
+                {
+                    dragging = true;
+                    startPt = p;
+                    rect = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
+                    redrawShape();
+                }
+                else
+                {
+                    poly.push(p);
+                    redrawShape();
+                }
+            });
+
+            overlay.addEventListener('pointermove', function (ev)
+            {
+                if (mode !== 'rect' || !dragging || !rect)
+                {
+                    return;
+                }
+                var p = toCanvasCSS(ev);
+                rect.x1 = p.x;
+                rect.y1 = p.y;
+                redrawShape();
+            });
+
+            overlay.addEventListener('pointerup', function (ev)
+            {
+                if (mode !== 'rect' || !dragging)
+                {
+                    return;
+                }
+                dragging = false;
+                if (Math.abs(rect.x1 - rect.x0) > 3 && Math.abs(rect.y1 - rect.y0) > 3)
+                {
+                    computePreview();
+                }
+                else
+                {
+                    rect = null;
+                    redrawShape();
+                    say('框选太小，请重新拖动');
+                }
+            });
+
+            overlay.addEventListener('dblclick', function (ev)
+            {
+                if (mode !== 'poly')
+                {
+                    return;
+                }
+                ev.preventDefault();
+                // 双击会产生两次 pointerdown，去掉重复点
+                if (poly.length >= 2)
+                {
+                    var a = poly[poly.length - 1];
+                    var b = poly[poly.length - 2];
+                    if (Math.abs(a.x - b.x) < 3 && Math.abs(a.y - b.y) < 3)
+                    {
+                        poly.pop();
+                    }
+                }
+                if (poly.length >= 3)
+                {
+                    computePreview();
+                }
+                else
+                {
+                    say('多边形至少需要 3 个点');
+                }
+            });
+        }
+
+        /* ---------------- 导出 ---------------- */
+
+        /* 自测 / 演示：?demo=seg 自动框选模型左侧一块（&segapply=1 直接应用拆分） */
+        function demoIfRequested()
+        {
+            var cfg = global.MV.config || {};
+            if (cfg.demo !== 'seg')
+            {
+                return;
+            }
+
+            var tries = 0;
+            function tick()
+            {
+                var a = app();
+                var target = null;
+                if (a)
+                {
+                    for (var i = 0; i < a.layers.length; i++)
+                    {
+                        if ((a.layers[i].kind === 'mesh' || a.layers[i].kind === 'points') &&
+                            a.layers[i].visible)
+                        {
+                            target = a.layers[i];
+                            break;
+                        }
+                    }
+                }
+                var v0 = a && a.views[0];
+                if (!target || !v0 || !v0.rect || !(v0.rect.w > 0) || tries++ > 60)
+                {
+                    // 用 setTimeout 而非 rAF：无头浏览器里 rAF 可能不再推进，导致 demo 永不执行
+                    return global.setTimeout(tick, 16);
+                }
+
+                a.selectedId = target.id;
+                hooks.refreshTree();
+                hooks.refreshProps();
+
+                setMode('rect');
+
+                var cv = hooks.canvas ? hooks.canvas() : null;
+                var w = (cv && cv.clientWidth) || 800;
+                var h = (cv && cv.clientHeight) || 600;
+                rect = { x0: w * 0.44, y0: h * 0.36, x1: w * 0.66, y1: h * 0.70 };
+                redrawShape();
+                computePreview();
+
+                // 无头浏览器里 rAF 可能不再推进，这里主动画一帧
+                try
+                {
+                    a.renderFrame();
+                }
+                catch (e)
+                {
+                    /* ignore */
+                }
+
+
+                if (cfg.segapply)
+                {
+                    applySplit();
+                }
+            }
+            global.requestAnimationFrame(tick);
+        }
+
+        /* 交互接线交给 app：这里只暴露纯逻辑入口 */
+        function currentMode()
+        {
+            return mode;
+        }
+
+        function toggleMode(m)
+        {
+            setMode(mode === m ? null : m);
+        }
+
+        function cancelEdit()
+        {
+            setMode(null);
+            say('已取消编辑');
+        }
+
+        function onKey(ev)
+        {
+            // 空格 = 继续选中：保留当前高亮，再框一块追加进去（与「继续裁剪」按钮一致）
+            // 裁剪模式下**一律**吃掉默认行为：否则空格会触发焦点所在按钮的 click
+            if ((ev.key === ' ' || ev.code === 'Space') && mode)
+            {
+                ev.preventDefault();
+                if (preview)
+                {
+                    beginAppend();
+                }
+                return true;
+            }
+
+            if (ev.key === 'Escape' && mode)
+            {
+                setMode(null);
+                return true;
+            }
+            if (ev.key === 'Enter' && mode === 'poly' && poly.length >= 3)
+            {
+                computePreview();
+                return true;
+            }
+            return false;
+        }
+
+        /* 拾取查询：纯几何计算在 algo.js，这里只组装参数与还原结果。 */
+        var pickWorker = null;
+        var pickWorkerBroken = false;
+        var pickPending = Object.create(null);
+        var pickReqId = 0;
+        var clipPending = Object.create(null);
+        var clipReqId = 0;
+        var workerSceneSig = '';
+        var coreSceneSig = '';
+        var coreScenes = null;
+
+        function pickScriptVersion()
+        {
+            if (typeof document === 'undefined') { return ''; }
+        var s = document.querySelector('script[src*="algo.js"]') ||
+                document.querySelector('script[src*="app.js"]');
+            if (!s) { return ''; }
+            var m = /[?&]v=([^&]+)/.exec(s.src);
+            return m ? m[1] : '';
+        }
+
+        function getPickWorker()
+        {
+            if (pickWorker || pickWorkerBroken) { return pickWorker; }
+            if (!/^https?:$/.test(global.location.protocol) || !global.Worker)
+            {
+                pickWorkerBroken = true;
+                return null;
+            }
+            try
+            {
+                var v = pickScriptVersion();
+                pickWorker = new global.Worker('js/worker_algo.js' + (v ? ('?v=' + v) : ''));
+                pickWorker.onmessage = function (ev)
+                {
+                    var m = ev.data || {};
+                    if (m.cmd === 'error' || m.cmd === 'clipError')
+                    {
+                        var ids = [];
+                        for (var k in pickPending) { ids.push(k); }
+                        for (var i = 0; i < ids.length; i++)
+                        {
+                            var pe = pickPending[ids[i]];
+                            delete pickPending[ids[i]];
+                            pe.resolve(pickSync(pe.app, pe.ray, pe.layers));
+                        }
+                        for (var ck in clipPending)
+                        {
+                            var cp = clipPending[ck];
+                            delete clipPending[ck];
+                            cp.reject(new Error(m.message || 'clip worker error'));
+                        }
+                        if (m.cmd === 'error')
+                        {
+                            pickWorkerBroken = true;
+                            workerSceneSig = '';
+                        }
+                        return;
+                    }
+                    if (m.cmd === 'clip')
+                    {
+                        var c = clipPending[m.id];
+                        if (!c) { return; }
+                        delete clipPending[m.id];
+                        c.resolve(m.result);
+                        return;
+                    }
+                    if (m.cmd !== 'pick') { return; }
+                    var p = pickPending[m.id];
+                    if (!p) { return; }
+                    delete pickPending[m.id];
+                    p.resolve(hydrateHit(m.hit, p.app));
+                };
+                pickWorker.onerror = function ()
+                {
+                    pickWorkerBroken = true;
+                    workerSceneSig = '';
+                    var keys = [];
+                    for (var k2 in pickPending) { keys.push(k2); }
+                    for (var j = 0; j < keys.length; j++)
+                    {
+                        var pj = pickPending[keys[j]];
+                        delete pickPending[keys[j]];
+                        pj.resolve(pickSync(pj.app, pj.ray, pj.layers));
+                    }
+                    for (var ckey in clipPending)
+                    {
+                        var cj = clipPending[ckey];
+                        delete clipPending[ckey];
+                        cj.reject(new Error('clip worker unavailable'));
+                    }
+                    try { pickWorker.terminate(); } catch (e) { }
+                    pickWorker = null;
+                };
+            }
+            catch (e)
+            {
+                pickWorkerBroken = true;
+                pickWorker = null;
+            }
+            return pickWorker;
+        }
+
+        function sceneSignature(app)
+        {
+            var parts = [];
+            for (var i = 0; i < app.layers.length; i++)
+            {
+                var l = app.layers[i];
+                if (!l.gpu) { continue; }
+                var n = l.kind === 'mesh' ? (l.gpu.triCount || 0) : (l.gpu.count || 0);
+                parts.push(l.id + ':' + l.kind + ':' + n);
+            }
+            return parts.join('|');
+        }
+
+        function buildScenes(app, copy)
+        {
+            var scenes = Object.create(null);
+            var transfers = [];
+            for (var i = 0; i < app.layers.length; i++)
+            {
+                var l = app.layers[i];
+                if (!l.gpu) { continue; }
+                var d = l.data || {};
+                var sc = { kind: l.kind === 'mesh' ? 'mesh' : 'points' };
+                if (sc.kind === 'mesh')
+                {
+                    var src = d.uniqVerts || d.positions;
+                    sc.positions = copy ? new Float32Array(src) : src;
+                    var ri = d.remap || null;
+                    sc.remap = ri ? (copy ? new Uint32Array(ri) : ri) : null;
+                    sc.count = l.gpu.triCount || d.count || 0;
+                    if (copy && sc.positions.buffer) { transfers.push(sc.positions.buffer); }
+                    if (copy && sc.remap && sc.remap.buffer) { transfers.push(sc.remap.buffer); }
+                }
+                else
+                {
+                    sc.positions = copy ? new Float32Array(d.positions) : d.positions;
+                    sc.count = l.gpu.count || 0;
+                    sc.normals = d.normals ? (copy ? new Float32Array(d.normals) : d.normals) : null;
+                    sc.tags = d.tags ? (copy ? d.tags.slice() : d.tags) : null;
+                    sc.scalars = d.scalars ? d.scalars.map(function (s)
+                    {
+                        return { name: s.name,
+                            values: s.values ? (copy ? new Float32Array(s.values) : s.values) : null };
+                    }) : null;
+                    if (copy)
+                    {
+                        if (sc.positions && sc.positions.buffer) { transfers.push(sc.positions.buffer); }
+                        if (sc.normals && sc.normals.buffer) { transfers.push(sc.normals.buffer); }
+                        if (sc.scalars)
+                        {
+                            for (var si = 0; si < sc.scalars.length; si++)
+                            {
+                                if (sc.scalars[si].values && sc.scalars[si].values.buffer)
+                                {
+                                    transfers.push(sc.scalars[si].values.buffer);
+                                }
+                            }
+                        }
+                    }
+                }
+                scenes[l.id] = sc;
+            }
+            return { scenes: scenes, transfers: transfers };
+        }
+
+        function hydrateHit(hit, app)
+        {
+            if (!hit) { return null; }
+            var layer = null;
+            for (var i = 0; i < app.layers.length; i++)
+            {
+                if (app.layers[i].id === hit.layerId) { layer = app.layers[i]; break; }
+            }
+            if (!layer) { return null; }
+            hit.layer = layer;
+            return hit;
+        }
+
+        function pickSync(app, ray, layers)
+        {
+            var sig = sceneSignature(app);
+            if (sig !== coreSceneSig || !coreScenes)
+            {
+                coreScenes = buildScenes(app, false).scenes;
+                coreSceneSig = sig;
+            }
+            return global.MV.algoCore.pickScene(ray.eye, ray.dir, layers, coreScenes);
+        }
+
+        function pickAsync(app, ray, layers)
+        {
+            var total = 0;
+            for (var i = 0; i < layers.length; i++)
+            {
+                var l = null;
+                for (var j = 0; j < app.layers.length; j++)
+                {
+                    if (app.layers[j].id === layers[i].id) { l = app.layers[j]; break; }
+                }
+                if (!l || !l.gpu) { continue; }
+                total += l.kind === 'mesh' ? (l.gpu.triCount || 0) : (l.gpu.count || 0);
+            }
+            if (total < 4000) { return Promise.resolve(pickSync(app, ray, layers)); }
+            var W = getPickWorker();
+            if (!W) { return Promise.resolve(pickSync(app, ray, layers)); }
+
+            var sig = sceneSignature(app);
+            if (sig !== workerSceneSig)
+            {
+                var snap = buildScenes(app, true);
+                W.postMessage({ cmd: 'initScene', scenes: snap.scenes, signature: sig }, snap.transfers);
+                workerSceneSig = sig;
+            }
+            var id = ++pickReqId;
+            return new Promise(function (resolve)
+            {
+                pickPending[id] = { resolve: resolve, app: app, ray: ray, layers: layers };
+                W.postMessage({ id: id, cmd: 'pick', req: {
+                    eye: ray.eye, dir: ray.dir, layers: layers
+                } });
+            });
+        }
+
+        function clipSync(layer, regions)
+        {
+            var core = global.MV.algoCore;
+            if (!core || !core.splitMeshByRegions) { return null; }
+            return layer.kind === 'mesh'
+                ? core.splitMeshByRegions(layer, regions)
+                : core.splitPointsByRegions(layer, regions);
+        }
+
+        function sceneSnapshotOfLayer(layer)
+        {
+            var d = layer.data || {};
+            var sc = { kind: layer.kind === 'mesh' ? 'mesh' : 'points' };
+            var transfers = [];
+            if (sc.kind === 'mesh')
+            {
+                var src = d.uniqVerts || d.positions;
+                sc.positions = new Float32Array(src);
+                if (d.remap) { sc.remap = new Uint32Array(d.remap); }
+                sc.count = d.count || Math.floor(src.length / 9);
+                transfers.push(sc.positions.buffer);
+                if (sc.remap) { transfers.push(sc.remap.buffer); }
+            }
+            else
+            {
+                sc.positions = new Float32Array(d.positions);
+                sc.count = d.count || Math.floor(sc.positions.length / 3);
+                if (d.normals) { sc.normals = new Float32Array(d.normals); }
+                if (d.tags) { sc.tags = new Float32Array(d.tags); }
+                if (d.colors) { sc.colors = new Float32Array(d.colors); }
+                if (d.scalars)
+                {
+                    sc.scalars = d.scalars.map(function (s)
+                    {
+                        var o = { name: s.name, values: s.values ? new Float32Array(s.values) : null };
+                        if (o.values) { transfers.push(o.values.buffer); }
+                        return o;
+                    });
+                }
+                transfers.push(sc.positions.buffer);
+                if (sc.normals) { transfers.push(sc.normals.buffer); }
+                if (sc.tags) { transfers.push(sc.tags.buffer); }
+                if (sc.colors) { transfers.push(sc.colors.buffer); }
+            }
+            return { scene: sc, transfers: transfers };
+        }
+
+        function clipAsync(layer, regions)
+        {
+            var W = getPickWorker();
+            if (!W || !layer) { return Promise.resolve(clipSync(layer, regions)); }
+            var snap = sceneSnapshotOfLayer(layer);
+            var id = ++clipReqId;
+            return new Promise(function (resolve, reject)
+            {
+                clipPending[id] = { resolve: resolve, reject: reject };
+                W.postMessage({ id: id, cmd: 'clip', req: {
+                    scene: snap.scene, kind: layer.kind, regions: regions
+                } }, snap.transfers);
+            });
+        }
+
+        global.MV.clipComputeAsync = function (layer, regions)
+        {
+            if (!layer) { return Promise.resolve(null); }
+            return clipAsync(layer, regions).catch(function ()
+            {
+                return clipSync(layer, regions);
+            });
+        };
+
+        function pickableLayers(app, clientX, onlyId)
+        {
+            var vi = app.viewIndexAt ? app.viewIndexAt(clientX) : 0;
+            var v = app.views && app.views[vi];
+            var out = [];
+            for (var i = 0; i < app.layers.length; i++)
+            {
+                var l = app.layers[i];
+                if (onlyId && l.id !== onlyId) { continue; }
+                if (!l.visible || !l.gpu) { continue; }
+                if (v && v.slots && !(app.settings && app.settings.singleView) &&
+                    !v.slots[l.slot] && l.slot !== 'S') { continue; }
+                var req = { id: l.id, kind: l.kind === 'mesh' ? 'mesh' : 'points' };
+                if (req.kind === 'points')
+                {
+                    req.shape = app.pickShape(l, vi);
+                    req.camB = v && v.camera ? v.camera.basis() : null;
+                }
+                out.push(req);
+            }
+            return out;
+        }
+
+        function installPickQueryMethods()
+        {
+            var App = global.MV && global.MV.App;
+            if (!App) { return; }
+
+        App.prototype.pickShape = function (layer, vi)
+        {
+            var bb0 = layer.data && layer.data.bbox;
+            var fallbackR = (bb0 && bb0.min && bb0.max)
+                ? Math.max(global.MV.math.BBox.radius(bb0) * 0.012, 1e-6)
+                : 1.0;
+            var v = this.views && this.views[vi];
+            if (!v || !v.camera || !v.rect)
+            {
+                return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
+            }
+            var bb = layer.data.bbox;
+            if (!bb || !bb.min || !bb.max)
+            {
+                return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
+            }
+            var b = v.camera.basis();
+            var cx = (bb.min[0] + bb.max[0]) * 0.5 - b.eye[0];
+            var cy = (bb.min[1] + bb.max[1]) * 0.5 - b.eye[1];
+            var cz = (bb.min[2] + bb.max[2]) * 0.5 - b.eye[2];
+            var depth = cx * b.forward[0] + cy * b.forward[1] + cz * b.forward[2];
+            if (depth <= 1e-6) { depth = Math.sqrt(cx * cx + cy * cy + cz * cz); }
+            if (depth <= 1e-6)
+            {
+                return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
+            }
+            var viewH = Math.max(v.rect.h / (this.dpr || 1), 1);
+            var perPx = 2 * depth * Math.tan(v.camera.fov * 0.5) / viewH;
+            var scale = (this.settings && this.settings.pointScale) || 1;
+            var ptPx = (layer.pointSize || 3) * scale;
+            var radiusPx = Math.max(ptPx * 0.5, 1);
+            var corePx = Math.max(radiusPx + 8, 12);
+            var thickPx = Math.max(radiusPx + 4, 6);
+            var armPx = Math.max(radiusPx + 16, 22);
+            return {
+                core: perPx * corePx,
+                arm: perPx * armPx,
+                thick: perPx * thickPx,
+                perPx: perPx
+            };
+        };
+
+        App.prototype.rayPickLayer = function (clientX, clientY, layerId)
+        {
+            var ray = this.rayFromScreen(clientX, clientY);
+            var layers = pickableLayers(this, clientX, layerId);
+            if (!layers.length) { return Promise.resolve(null); }
+            var self = this;
+            return pickAsync(this, ray, layers).then(function (hit)
+            {
+                return hydrateHit(hit, self);
+            });
+        };
+
+        App.prototype.rayPick = function (clientX, clientY)
+        {
+            var ray = this.rayFromScreen(clientX, clientY);
+            var layers = pickableLayers(this, clientX, null);
+            if (!layers.length) { return Promise.resolve(null); }
+            var self = this;
+            return pickAsync(this, ray, layers).then(function (hit)
+            {
+                return hydrateHit(hit, self);
+            });
+        };
+
+        }
+
+        /* 射线基础：屏幕坐标与相机互转 */
+        function installRayMethods()
+        {
+            var App = global.MV && global.MV.App;
+            if (!App) { return; }
+
+        App.prototype.worldToScreen = function (p, vi)
+        {
+            vi = vi || 0;
+            var v = this.views && this.views[vi];
+            if (!v || !v.camera) { return null; }
+
+            var cam = v.camera;
+            var rect = v.rect;
+            var dpr = this.dpr || 1;
+            var b = cam.basis();
+
+            var dx = p[0] - b.eye[0];
+            var dy = p[1] - b.eye[1];
+            var dz = p[2] - b.eye[2];
+
+            var zc = dx * b.forward[0] + dy * b.forward[1] + dz * b.forward[2];
+            if (zc <= 1e-9) { return null; }            // 在相机背后
+
+            var xc = dx * b.right[0] + dy * b.right[1] + dz * b.right[2];
+            var yc = dx * b.up[0] + dy * b.up[1] + dz * b.up[2];
+
+            var tanH = Math.tan(cam.fov * 0.5);
+            var aspect = rect.w / Math.max(rect.h, 1);
+
+            var px = ((xc / (zc * tanH * aspect)) + 1) / 2 * rect.w + rect.x;
+            var py = (1 - (yc / (zc * tanH))) / 2 * rect.h + rect.y;
+
+            /* 落在本视图矩形外就不返回 —— 双视图并排时，
+             * 一个点只应出现在真正看得到它的那一侧。 */
+            if (px < rect.x || px > rect.x + rect.w ||
+                py < rect.y || py > rect.y + rect.h)
+            {
+                return null;
+            }
+
+            return { x: px / dpr, y: py / dpr, depth: zc };
+        };
+
+        /* 宽松拾取图层：把每个可见图层的 bbox 8 角点投影到屏幕，
+         * 点击落在其包围矩形内就算命中；多个命中时取投影面积最小（最贴近点击处）的。
+         * 仅用于"点数据切换选中层"的兜底，不返回精确交点。 */
+        App.prototype.pickLayerLoose = function (clientX, clientY)
+        {
+            var vi = this.viewIndexAt ? this.viewIndexAt(clientX, clientY) : 0;
+            var best = null, bestArea = Infinity;
+            for (var i = 0; i < this.layers.length; i++)
+            {
+                var L = this.layers[i];
+                if (!L.visible || !L.gpu) { continue; }
+                var v = this.views && this.views[vi];
+                if (v && v.slots && !(this.settings && this.settings.singleView) &&
+                    !v.slots[L.slot] && L.slot !== 'S') { continue; }
+                var bb = L.data && L.data.bbox;
+                if (!bb || !bb.min || !bb.max) { continue; }
+                var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                var ok = false;
+                for (var c = 0; c < 8; c++)
+                {
+                    var p = [
+                        (c & 1) ? bb.max[0] : bb.min[0],
+                        (c & 2) ? bb.max[1] : bb.min[1],
+                        (c & 4) ? bb.max[2] : bb.min[2]
+                    ];
+                    var s = this.worldToScreen(p, vi);
+                    if (!s) { continue; }
+                    ok = true;
+                    if (s.x < minX) { minX = s.x; }
+                    if (s.x > maxX) { maxX = s.x; }
+                    if (s.y < minY) { minY = s.y; }
+                    if (s.y > maxY) { maxY = s.y; }
+                }
+                if (!ok) { continue; }
+                /* 留一点容差，避免点在边缘时选不中 */
+                var pad = 4;
+                if (clientX < minX - pad || clientX > maxX + pad ||
+                    clientY < minY - pad || clientY > maxY + pad) { continue; }
+                var area = (maxX - minX) * (maxY - minY);
+                if (area < bestArea) { bestArea = area; best = L; }
+            }
+            return best;
+        };
+
+        App.prototype.rayFromScreen = function (clientX, clientY)
+        {
+            var V = global.MV.math.Vec3;
+            var vi = this.viewIndexAt(clientX);
+            var v = this.views[vi];
+            var cam = v.camera;
+            var rect = v.rect;
+            var cr = this.canvas.getBoundingClientRect();
+            var dpr = this.dpr || 1;
+
+            var px = (clientX - cr.left) * dpr - rect.x;
+            var py = (clientY - cr.top) * dpr - rect.y;
+            var ndcX = px / Math.max(rect.w, 1) * 2 - 1;
+            var ndcY = 1 - py / Math.max(rect.h, 1) * 2;
+
+            // 用相机自身的基（自由旋转会带来滚转，不能再用世界 Z 求 right/up）
+            var b = cam.basis();
+            var tanH = Math.tan(cam.fov * 0.5);
+            var aspect = rect.w / Math.max(rect.h, 1);
+
+            return {
+                eye: b.eye,
+                vi: vi,
+                dir: V.normalize([
+                    b.forward[0] + b.right[0] * ndcX * tanH * aspect + b.up[0] * ndcY * tanH,
+                    b.forward[1] + b.right[1] * ndcX * tanH * aspect + b.up[1] * ndcY * tanH,
+                    b.forward[2] + b.right[2] * ndcX * tanH * aspect + b.up[2] * ndcY * tanH
+                ])
+            };
+        };
+
+        }
+
+        /* 拾取查询：按层求交、十字判定、命中信息组装 */
+
+        /* 拾取状态：光标、模式开关、点列表、旋转中心 */
+        function installPickStateMethods()
+        {
+            var App = global.MV && global.MV.App;
+            if (!App) { return; }
+
+        App.prototype.pickTarget = function (clientX, clientY)
+        {
+            var self = this;
+            Promise.resolve(this.rayPick(clientX, clientY)).then(function (hit)
+            {
+                if (!hit)
+                {
+                    hooks.notify('未拾取到数据（Ctrl + 左键单击模型，或先点「重设」）');
+                    return;
+                }
+                self.views[self.viewIndexAt(clientX)].camera.target = hit.pos.slice();
+                self.markDirty();
+                hooks.notify('旋转中心已设为 (' + hit.pos[0].toFixed(2) + ', ' +
+                    hit.pos[1].toFixed(2) + ', ' + hit.pos[2].toFixed(2) + ')');
+            });
+        };
+
+        App.prototype.setPickCursor = function (on)
+        {
+            if (!this.canvas) { return; }
+            if (on) { this.canvas.classList.add('picking'); }
+            else { this.canvas.classList.remove('picking'); }
+        };
+
+        /* 光标由四个来源共享：拾取模式、设旋转中心、N-N 选点、框选临时锁。
+         * 用户视角锁不参与：锁定后这些工具照常用，准星不能被锁掉。 */
+        App.prototype._syncPickCursor = function ()
+        {
+            this.setPickCursor(!!(this.pickInfo || this.pickMode ||
+                this.suppressPick || this.cameraLockSeg));
+        };
+
+        App.prototype.setPickInfo = function (on)
+        {
+            this.pickInfo = !!on;
+            if (this.pickInfo)
+            {
+                this.pickPoints = this.pickPoints || [];
+                this._syncPickCursor();
+                hooks.notify('拾取模式：在数据上单击取点，Esc 退出');
+            }
+            else
+            {
+                /* 退出即清空。原来只切光标、保留 pickPoints，于是：
+                 *   - 视图里的序号标签一直挂着
+                 *   - renderPickBar 的判断是「未激活且无点才隐藏」，
+                 *     点还在就照样显示，信息栏也留在那儿
+                 * 下次进入拾取模式还会看到上次的残留。 */
+                this.pickPoints = [];
+                this._syncPickCursor();
+                hooks.notify('已退出拾取模式');
+            }
+
+            // pickPoints 已清空，这里传进去的就是空数组，信息栏随之隐藏
+            hooks.renderPickBar(this.pickPoints || [], this.pickInfo);
+
+
+            this.markDirty();
+        };
+
+        App.prototype.togglePickInfo = function ()
+        {
+            this.setPickInfo(!this.pickInfo);
+        };
+
+        App.prototype.addPickPoint = function (clientX, clientY, hit0)
+        {
+            var self = this;
+            Promise.resolve(hit0 || this.rayPick(clientX, clientY)).then(function (hit)
+            {
+                if (!hit)
+                {
+                    hooks.notify('未拾取到数据（点在模型或点云上）');
+                    return;
+                }
+                self.pickPoints = self.pickPoints || [];
+                /* 不限个数：边长 / 角度取最近几个点计算，其余照样在信息栏列出坐标。 */
+                self.pickPoints.push(hit);
+                hooks.renderPickBar(self.pickPoints, true);
+                hooks.notify('已拾取 ' + self.pickPoints.length + ' 个点（Esc 退出）');
+                self.markDirty();
+            });
+        };
+
+        App.prototype.clearPicks = function ()
+        {
+            this.pickPoints = [];
+            hooks.renderPickBar([], this.pickInfo);
+            this.markDirty();
+        };
+
+        App.prototype.beginPickCenter = function ()
+        {
+            this.pickMode = true;
+            this._syncPickCursor();
+            hooks.notify('点击模型表面设置旋转中心（Esc 取消）');
+        };
+
+        App.prototype.cancelPickCenter = function ()
+        {
+            if (!this.pickMode)
+            {
+                return;
+            }
+            this.pickMode = false;
+            if (this.canvas) { this.canvas.style.cursor = ''; }
+            this._syncPickCursor();
+            hooks.notify('已取消设置旋转中心');
+        };
+
+        }
+
+        function installPickMethods()
+        {
+            installRayMethods();
+            installPickQueryMethods();
+            installPickStateMethods();
+        }
+
+        global.MV.algo = global.MV.algo || {};
+        global.MV.algo.installAppMethods = installPickMethods;
+        global.MV.algo.bindHooks = bindHooks;
+
+        /* 裁剪的交互入口（app 绑定按钮 / 键盘后调用） */
+        global.MV.algo.currentMode = currentMode;
+        global.MV.algo.toggleMode = toggleMode;
+        global.MV.algo.applySplit = applySplit;
+        global.MV.algo.mergeData = mergeData;
+        global.MV.algo.cancelEdit = cancelEdit;
+        global.MV.algo.onKey = onKey;
+        global.MV.algo.demoIfRequested = demoIfRequested;
+
+        /* 裁剪改造：追加选区 / 撤销 / 状态查询 */
+        global.MV.algo.setMode = setMode;
+        global.MV.algo.togglePreview = togglePreview;
+        global.MV.algo.beginAppend = beginAppend;
+        global.MV.algo.undoSelection = undoSelection;
+        global.MV.algo.hasPreview = hasPreview;
+        global.MV.algo.selectionCount = selectionCount;
+
+    })(window);
 
     /* ---------------- 启动 ---------------- */
     global.MV.App = App;

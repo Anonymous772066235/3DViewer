@@ -131,19 +131,21 @@ POINTS(text) · 点 38,000 · 标量 2 列 · 法向
 现在 `pointerup` 时若判定为「没拖动过的单击」（`moved < 5`），就做一次 `rayPick`，
 命中谁就把谁设为当前图层。只在单击时做，旋转视角不触发 raycast。
 
-**两个后台线程的分工**
+**三个后台线程的分工**
 
-有两个 Worker 把主线程上的 O(面数) 计算搬走：
+三个 Worker 把主线程上的 O(面数) 计算搬走：
 
 | Worker | 承担 | 产出 |
 | --- | --- | --- |
-| `worker_io.js`（Worker 实例） | 导入串行依赖链 | 文件解析 + 顶点焊接 / 索引化 / 空间分块 + **拓扑（边/边界/法向）** + 拾取网格 |
-| `worker_align.js` | 配准迭代 + 法向 | 变换矩阵、收敛进度 |
+| `worker_io.js`（Worker 实例） | 导入串行依赖链 | 文件解析 + 顶点焊接 / 索引化 / 空间分块 + **拓扑（边/边界/法向）** |
+| `worker_algo.js`（配准实例） | 配准迭代 + 法向 | 变换矩阵、收敛进度 |
+| `worker_algo.js`（拾取/裁剪实例） | 常驻拾取求交 | 缓存图层快照 / 后台建索引；`pick` 只回传纯命中数据 |
 
-两者统一 `worker_` 前缀命名（`worker_icp` / `worker_io`），保持独立线程；
-其中 `worker_io.js` 是双环境内核（主线程 script + Worker 实例同一份代码），
-避免配准长任务阻塞导入与拓扑。主线程只保留 WebGL 上传（`gl.bufferData`）、相机与 DOM。
-`file://` 下两者均静默回退同步路径，功能不变、只是变慢。
+三个 Worker 实例来自两个脚本：`worker_io.js` 与 `worker_algo.js`；后者同时服务配准和拾取/裁剪，两实例互不共享状态。algo 相关实现收敛为两个文件：`algo.js` 保存纯算法（射线求交、CSR 拾取索引、点云粗筛、ICP 与 Super4PCS），`worker_algo.js` 只做 Worker 协议。
+主线程与三个 Worker 共用 `algo.js`；脚本加载顺序固定为
+`core.js → algo.js → worker_io.js → render.js → optimize.js → ui.js → app.js`。
+`app.js` 负责交互、可见性 / 槽位过滤、场景快照与命中回填，渲染器负责 WebGL 上传（`gl.bufferData`）；
+`file://` 下 Worker 均静默回退同步路径，其中小数据拾取走同步快路径，功能不变、只是大任务变慢。
 
 **主线程路径的时间切片（没有 Worker 时的兜底）**
 
@@ -173,7 +175,7 @@ if (r.partial) { nextIteration(tick, 0); return; }   // 让出主线程，续下
 
 **配准走 Worker 后的三个坑**
 
-ICP 迭代搬进 `js/worker_align.js` 后，主线程最大帧间隔从数百毫秒降到 **17 ms**。
+ICP 迭代搬进 `js/worker_algo.js` 后，主线程最大帧间隔从数百毫秒降到 **17 ms**。
 但接得不对时是**静默失效**（主线程很流畅、一个进度都不回报），排查顺序如下：
 
 1. **启动时机必须在「运行态就绪」之后**
@@ -202,11 +204,11 @@ ICP 迭代搬进 `js/worker_align.js` 后，主线程最大帧间隔从数百毫
 | 路径 | RMS | 主线程最大帧间隔 |
 | --- | --- | --- |
 | Worker（无粗配准） | 0.0000 | **17 ms** |
-| Worker（勾 4PCS） | 0.0000 | 17 ms（4PCS 已搬入 `worker_align.js`） |
+| Worker（勾 4PCS） | 0.0000 | 17 ms（4PCS 已搬入 `worker_algo.js`） |
 | 无 Worker 回退 | 0.0000（与 Worker 一致） | — |
 
-> `worker_align.js` 统一承担 4PCS 粗配准（无初始位姿 / 无约束）、候选验证与 ICP 精配准；
-> 主线程只接收每步矩阵写 GPU 预览，不再跑任何搜索计算。
+> `worker_algo.js` 的配准实例承担 4PCS 粗配准（无初始位姿 / 无约束）与 ICP 精配准；
+> 候选验证仍在主线程，主线程只接收每步矩阵写 GPU 预览。
 
 **`previewMat` 上传前必须转置（行主序 vs 列主序）**
 
@@ -527,6 +529,10 @@ WebGL 上下文是 `alpha: false`，重新分配 drawing buffer（`canvas.width 
 | 3 点 | 追加 `角度 ∠P1P2P3`（以 P2 为顶点，度）与 `边长 P2P1`；最近两点 `P2P3` 加粗 |
 
 > 原来单列的「距离」与最近两点的边长数值相同，已合并；只选两点时也照样计算显示。
+
+`rayPick` / `rayPickLayer` 返回 Promise：交互入口与 Worker 桥接在 `app.js`，主线程只构造射线、按可见性与槽位过滤图层，
+大网格交给 `worker_algo.js` 常驻求交并缓存索引，Worker 只回传坐标 / 法向 / 图层 ID，
+主线程再回填 `layer` 活对象；小于 4000 顶点 / 面片时走同步快路径，`file://` 与 Worker 失败也回退 `algo.js`。
 
 - 视角里每个拾取点显示一枚**序号标签** `P1 / P2 / P3…`，与 N-N 选点同一套标签体系
   （药丸 + 指位圆点、跟帧刷新）：最近 3 个（参与边长/角度计算）亮紫，更早的压成灰；
@@ -1474,7 +1480,7 @@ ICP 一个错误起点。
 | --- | --- | --- |
 | `js/core.js` | **L1 基础**：Vec3 / Mat4 / Quat / BBox / OrbitCamera | DOM、GL、业务状态 |
 | `js/worker_io.js` | **L2 IO**：格式解析（STL/OBJ/PLY/OFF/glTF/点云）+ 规模估算 + 导出；双环境内核（主线程 + Worker） | DOM、界面交互（列确认弹窗在 ui.js） |
-| `js/algo.js` | **L3 算法**：三维裁剪、拾取与测量（**零 DOM / 零 GL**，交互入口以 `MV.algo.*` 导出，由 app 绑定按钮与键盘） | GL、DOM、`MV.ui`（全部经 `hooks` 注入） |
+| `js/algo.js` | **L3 纯算法**：拾取求交、裁剪拆分、ICP / Super4PCS（**零 DOM / 零 GL**），主线程与 Worker 共用 | GL、DOM、`MV.ui`（交互在 `app.js` / `ui.js`，Worker 协议在 `worker_algo.js`） |
 | `js/render.js` | **L4 渲染**：WebGL 管线 + 视角器 | 图层管理、业务规则 |
 | `js/ui.js` | **L5 界面**：场景树 / 属性面板 / 视图设置 / 弹窗 / 全局拖放 | GL 细节、算法实现 |
 | `js/app.js` | **L6 编排**：状态、图层、视图调度、输入分派、渲染循环、URL 参数（`MV.config`） | 具体算法与 DOM 细节 |

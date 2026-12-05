@@ -1876,7 +1876,6 @@
         if (elapsed >= 1000) { text += '   ' + fmtDur(elapsed); }
         $('pg-text').textContent = text;
         $('pg-fill').style.width = Math.max(0, Math.min(1, min)) * 100 + '%';
-        if (app && app.scheduleHud) { app.scheduleHud(); }
     }
 
     /* 省略 key 时落到 default，保持旧调用兼容；同 key 更新，不同 key 汇总。 */
@@ -3357,21 +3356,16 @@
     /* raw: [{ p, tag, num, cls }]，p 是世界坐标（已含当前位姿） */
     function paintMarks(id, raw)
     {
+        if (!app) { return; }
         var rec = ensureMarkLayer(id);
         if (!rec) { return; }
-
         var els = rec.els;
         var items = [];
-
-        /* 单视图模式下视图 1 的 rect 会退化，投影结果挤在左上角 (0,1) 附近，
-         * 于是每个点凭空多出一个"幽灵标签"。按实际可见视图数投影。 */
-        var single = !!(app && app.settings && app.settings.singleView);
-        var nViews = single ? 1 : (((app && app.views && app.views.length)) || 1);
+        var single = !!(app.settings && app.settings.singleView);
+        var nViews = single ? 1 : (((app.views && app.views.length)) || 1);
 
         for (var r = 0; r < raw.length; r++)
         {
-            /* 双视图并排时同一个点可能在两侧都可见，两侧都该标出来；
-             * 只投影视图 0 会导致右视图里一个标签都没有。 */
             for (var vi = 0; vi < nViews; vi++)
             {
                 var v = app.views && app.views[vi];
@@ -3379,8 +3373,8 @@
 
                 var s0 = app.worldToScreen(raw[r].p, vi);
                 if (!s0) { continue; }
-                items.push({ x: s0.x, y: s0.y, vi: vi, depth: s0.depth,
-                             tag: raw[r].tag, num: raw[r].num, cls: raw[r].cls });
+                items.push({ x: +s0.x.toFixed(1), y: +s0.y.toFixed(1), vi: vi, depth: s0.depth,
+                    tag: raw[r].tag, num: String(raw[r].num), kind: String(raw[r].cls || '').trim() });
             }
         }
 
@@ -3395,25 +3389,21 @@
         for (var k = 0; k < els.length; k++)
         {
             var el2 = els[k];
-
             if (k >= items.length)
             {
                 if (el2.style.display !== 'none') { el2.style.display = 'none'; }
                 continue;
             }
-
             var it = items[k];
-
-            el2.style.display = '';          /* 交给样式表的 flex，别写死 block */
-            el2.style.left = it.x.toFixed(1) + 'px';
-            el2.style.top = it.y.toFixed(1) + 'px';
-            el2.className = 'pick-mark ' + it.cls;
-
-            /* 前缀与编号分开放（样式里同字号、只差透明度），内容全是内部常量 */
-            var tagEl = el2.firstChild;
-            var numEl = el2.lastChild;
-            if (tagEl && tagEl.className === 'pm-tag') { tagEl.textContent = it.tag; }
-            if (numEl && numEl.className === 'pm-num') { numEl.textContent = String(it.num); }
+            var left = it.x.toFixed(1) + 'px', top = it.y.toFixed(1) + 'px';
+            var cls = 'pick-mark ' + it.kind;
+            if (el2._hx !== left) { el2.style.left = left; el2._hx = left; }
+            if (el2._hy !== top) { el2.style.top = top; el2._hy = top; }
+            if (el2.style.display !== '') { el2.style.display = ''; }
+            if (el2.className !== cls) { el2.className = cls; }
+            var tagEl = el2.firstChild, numEl = el2.lastChild;
+            if (tagEl && tagEl._htext !== it.tag) { tagEl.textContent = it.tag; tagEl._htext = it.tag; }
+            if (numEl && numEl._htext !== it.num) { numEl.textContent = it.num; numEl._htext = it.num; }
         }
     }
 
@@ -3496,9 +3486,6 @@
     {
         regDrawMarks();
         drawToolMarks();
-        /* 标签必须和这一帧的相机同帧：DOM 刚写完立即画 HUD，
-         * 只重算局部失效的快照，不再排到下一帧造成拖拽滞后。 */
-        if (app && app.renderHudNow) { app.renderHudNow(); }
     }
 
     /* ---------------- 列表与实时误差 ---------------- */
@@ -3698,8 +3685,6 @@
 
             box.style.left = x + 'px';
             box.style.top = y + 'px';
-            /* 表格拖动不经 dirty：现在只局部失效，直接同帧绘制才跟手 */
-            if (app && app.renderHudNow) { app.renderHudNow(); }
         });
 
         function endDrag()
@@ -3761,7 +3746,6 @@
         /* 摘要里的"点此展开/收起"要跟着变 */
         regRenderSummary(regEvaluate());
         if (regTableVisible) { regTableRender(regEvaluate()); }
-        if (app && app.scheduleHud) { app.scheduleHud(); }
     }
 
     /* 所有选点的 pid 并集（含尚未配对的一侧） */
@@ -3957,81 +3941,65 @@
         }
 
         var takeRef;
+        if (refHere && !dstHere) { takeRef = true; }
+        else if (!refHere && dstHere) { takeRef = false; }
 
-        if (refHere && !dstHere)
+        function addRefPoint(hit)
         {
-            takeRef = true;
+            var p = pickToData(hit.pos, refLay);
+            var pid = addPick('ref', refLay, p);
+            setInfo('已选 R' + pid + '  参考层 (' +
+                    fmt3p(p) + ')    参考 ' + regRefPts.length +
+                    ' / 目标 ' + regDstPts.length);
         }
-        else if (!refHere && dstHere)
+
+        function addDstPoint(hit)
         {
-            takeRef = false;
+            var p = pickToData(hit.pos, dstLay);
+            var pid = addPick('dst', dstLay, p);
+            setInfo('已选 A' + pid + '  目标层 (' +
+                    fmt3p(p) + ')    参考 ' + regRefPts.length +
+                    ' / 目标 ' + regDstPts.length);
         }
-        else
+
+        if (takeRef === undefined)
         {
-            /* 两层都在本视图可见（例如都属公共层 S，或单视图模式）：
-             * 分别求交，补给数量少的那边。 */
-            var hitRef2 = app.rayPickLayer ? app.rayPickLayer(cx, cy, refId) : null;
-            var hitDst2 = app.rayPickLayer ? app.rayPickLayer(cx, cy, dstId) : null;
-
-            if (!hitRef2 && !hitDst2)
+            /* 两层都在本视图可见：分别求交，补给数量少的那边。 */
+            Promise.all([
+                app.rayPickLayer ? app.rayPickLayer(cx, cy, refId) : null,
+                app.rayPickLayer ? app.rayPickLayer(cx, cy, dstId) : null
+            ]).then(function (r)
             {
-                setInfo('该位置没有命中参考层或目标层');
-                return;
-            }
-
-            takeRef = (hitRef2 && hitDst2)
-                ? (regRefPts.length <= regDstPts.length)
-                : !!hitRef2;
-
-            if (takeRef)
-            {
-                var pRef2 = pickToData(hitRef2.pos, refLay);
-                var pidR = addPick('ref', refLay, pRef2);
-                setInfo('已选 R' + pidR + '  参考层 (' +
-                        fmt3p(pRef2) + ')    参考 ' + regRefPts.length +
-                        ' / 目标 ' + regDstPts.length);
-            }
-            else
-            {
-                var pDst2 = pickToData(hitDst2.pos, dstLay);
-                var pidD = addPick('dst', dstLay, pDst2);
-                setInfo('已选 A' + pidD + '  目标层 (' +
-                        fmt3p(pDst2) + ')    参考 ' + regRefPts.length +
-                        ' / 目标 ' + regDstPts.length);
-            }
-
-            regRender();
+                var hitRef2 = r[0], hitDst2 = r[1];
+                if (!hitRef2 && !hitDst2)
+                {
+                    setInfo('该位置没有命中参考层或目标层');
+                    return;
+                }
+                var useRef = (hitRef2 && hitDst2)
+                    ? (regRefPts.length <= regDstPts.length)
+                    : !!hitRef2;
+                if (useRef) { addRefPoint(hitRef2); }
+                else { addDstPoint(hitDst2); }
+                regRender();
+            });
             return;
         }
 
         // 只有一侧在本视图可见：直接对它求交
         var layerId = takeRef ? refId : dstId;
-        var hit = app.rayPickLayer ? app.rayPickLayer(cx, cy, layerId) : null;
-
-        if (!hit)
-        {
-            setInfo('该位置没有命中' + (takeRef ? '参考层' : '目标层'));
-            return;
-        }
-
-        var pData = pickToData(hit.pos, takeRef ? refLay : dstLay);
-
-        if (takeRef)
-        {
-            var pidR2 = addPick('ref', refLay, pData);
-            setInfo('已选 R' + pidR2 + '  参考层 (' +
-                    fmt3p(pData) + ')    参考 ' + regRefPts.length +
-                    ' / 目标 ' + regDstPts.length);
-        }
-        else
-        {
-            var pidD2 = addPick('dst', dstLay, pData);
-            setInfo('已选 A' + pidD2 + '  目标层 (' +
-                    fmt3p(pData) + ')    参考 ' + regRefPts.length +
-                    ' / 目标 ' + regDstPts.length);
-        }
-
-        regRender();
+        Promise.resolve(app.rayPickLayer ? app.rayPickLayer(cx, cy, layerId) : null)
+            .then(function (hit)
+            {
+                if (!hit)
+                {
+                    setInfo('该位置没有命中' + (takeRef ? '参考层' : '目标层'));
+                    return;
+                }
+                if (takeRef) { addRefPoint(hit); }
+                else { addDstPoint(hit); }
+                regRender();
+            });
     }
 
     function regSolve()
@@ -4210,7 +4178,7 @@
      * 此前 ICP 单轮 ~215ms 全在主线程就是一串 200ms 级冻结
      * （实测最大帧间隔 933ms）。搬过去之后这些计算不再占主线程。
      *
-     * 详见 js/worker_align.js。Worker 不可用（老浏览器 / 创建失败）时自动退回
+     * 详见 js/worker_algo.js。Worker 不可用（老浏览器 / 创建失败）时自动退回
      * 原来的 tick 主线程推进 —— 两条路径的收敛判据与烘焙逻辑完全一致。
      */
     var icpWorkerInst = null;
@@ -4260,7 +4228,7 @@
         try
         {
             var v = scriptVersionTag();
-            icpWorkerInst = new global.Worker('js/worker_align.js' + (v ? ('?v=' + v) : ''));
+            icpWorkerInst = new global.Worker('js/worker_algo.js' + (v ? ('?v=' + v) : ''));
 
             /* 脚本加载失败 / Worker 内未捕获异常。
              * 没有这一层，importScripts 被 MIME 拒绝时是「静默失效」：
@@ -4556,7 +4524,7 @@
 
         var coarseOn = $('icp-coarse') ? $('icp-coarse').checked : true;
 
-        /* 4PCS 在 worker_align.js 里跑（无需初始位姿 / 无约束）。
+        /* 4PCS 在 worker_algo.js 里跑（无需初始位姿 / 无约束）。
          * 主线程只保存参数，coarseInit 时随点集一起发给 Worker；
          * 每一步 coarseStep 由 tick 驱动，矩阵回传后写 GPU 预览。 */
         var coarseOpts = null;
@@ -4746,7 +4714,7 @@
         }
         else if (phase === 'coarse')
         {
-            /* 4PCS 无需初始位姿、无约束。优先走 worker_align.js；
+            /* 4PCS 无需初始位姿、无约束。优先走 worker_algo.js；
              * file:// 无 Worker 时在主线程分步跑（每帧一步 + 进度条，仍不整体阻塞）。 */
             if (getIcpWorker())
             {
@@ -4772,7 +4740,7 @@
             }
         }
 
-        /* ICP 迭代走 Worker（粗配准已移入 worker_align.js，候选验证仍在主线程）。
+        /* ICP 迭代走 Worker（粗配准已移入 worker_algo.js，候选验证仍在主线程）。
          * 注意：这里**不能**提前判断 —— 勾了 4PCS 时 phase 先是 'coarse'，
          * 真正的入口在 stepVerify 结尾（phase 变 'icp' 处），由 bootMainIcp() 统一决定。 */
 
@@ -4785,7 +4753,7 @@
          * 仍留在 icpRun 内部是为了共用闭包状态（solver / cands / phase…），
          * 改成对象字段反而要传一堆参数，更容易出错。 */
 
-        /* 4PCS 在 worker_align.js 里按帧步进：每条 coarseStep 消息回传进度/矩阵，
+        /* 4PCS 在 worker_algo.js 里按帧步进：每条 coarseStep 消息回传进度/矩阵，
          * done 时回传 result。主线程只做预览，不跑任何搜索计算。 */
         function startWorkerCoarse()
         {
@@ -5650,7 +5618,7 @@
         if (!noLog) { pushLog(text, level); }
     }
 
-    /* 锁定按钮与顶栏徽标：放在 #view-area 外，不进入截图/HUD 合成。 */
+    /* 锁定按钮与顶栏徽标放在 #view-area 外，不进入截图。 */
     function syncViewLock(locked)
     {
         var b = $('btn-lock-view');
@@ -6359,7 +6327,6 @@
     {
         showSfbar = !!on;
         updateColorBar();
-        if (app && app.scheduleHud) { app.scheduleHud(); }
     }
 
     var showSfbar = true;      // 标量条是否显示（视图设置里可关）
@@ -6397,8 +6364,6 @@
         $('sf-min').textContent = fmtNum(mn);
         $('sf-max').textContent = fmtNum(mx);
         drawHist($('sf-hist'), sf, mn, mx, l.sfRamp | 0);
-        /* 直方图内容变了，DOM 无变化，需显式失效 HUD 缓存 */
-        if (app && app.invalidateHud) { app.invalidateHud(); }
         bar.classList.remove('hidden');
     }
 
@@ -7622,8 +7587,6 @@
                     e.clientY - drag.dy - drag.oy));
                 bar.style.left = x + 'px';
                 bar.style.top = y + 'px';
-                /* 局部失效后同帧绘制，拾取窗拖动不再慢一帧 */
-                if (app && app.renderHudNow) { app.renderHudNow(); }
             });
             function endDrag()
             {
@@ -7659,7 +7622,6 @@
                 bar.style.width = w + 'px';
                 bar.style.height = h + 'px';
                 var list = $('pick-list'); if (list) { list.scrollTop = list.scrollHeight; }
-                if (app && app.renderHudNow) { app.renderHudNow(); }
             });
             function endResize()
             {
@@ -8483,13 +8445,6 @@
             txt.textContent = light ? '深色' : '浅色';
         }
 
-        /* HUD 是手绘的，CSS 切主题不会自动重画；显式整帧失效并立即刷新。 */
-        var a = global.MV && global.MV.app;
-        if (a && a.invalidateHud)
-        {
-            a.invalidateHud();
-            if (a.renderHudNow) { a.renderHudNow(); }
-        }
     }
 
     /* 裁剪编辑栏：显隐 / 选中态 / 禁用态 / 选区块数（由 algo 的 hooks.segState 驱动） */
@@ -8597,6 +8552,88 @@
             panels[i].style.maxHeight = limit + 'px';
             panels[i].style.flex = '0 0 ' + limit + 'px';
         }
+        refreshPaneScrollbar();
+    }
+
+    function paneScrollTarget()
+    {
+        var panel = document.querySelector('#sidebar > .panel[data-tab]:not(.tab-hidden)');
+        if (!panel) { return null; }
+        var tab = panel.getAttribute('data-tab');
+        var host = panel;
+        if (tab === 'props') { host = panel.querySelector('.props') || panel; }
+        else if (tab === 'view') { host = panel.querySelector('.viewcfg') || panel; }
+        return host.scrollHeight > host.clientHeight + 1 ? host : null;
+    }
+
+    function refreshPaneScrollbar()
+    {
+        var bar = document.getElementById('pane-scrollbar');
+        var thumb = document.getElementById('pane-scroll-thumb');
+        var grip = document.getElementById('sidebar-resizer');
+        var host = paneScrollTarget();
+        if (!bar || !thumb || !grip || !host)
+        {
+            if (bar) { bar.classList.add('hidden'); }
+            return;
+        }
+
+        var panel = document.querySelector('#sidebar > .panel[data-tab]:not(.tab-hidden)');
+        var pr = panel.getBoundingClientRect();
+        var gr = grip.getBoundingClientRect();
+        var top = Math.max(0, pr.top - gr.top);
+        var height = Math.min(pr.height, gr.height - top);
+        var maxScroll = host.scrollHeight - host.clientHeight;
+        if (height <= 0 || maxScroll <= 1)
+        {
+            bar.classList.add('hidden');
+            return;
+        }
+
+        var thumbH = Math.max(24, Math.round(height * host.clientHeight / host.scrollHeight));
+        thumbH = Math.min(thumbH, height);
+        var travel = height - thumbH;
+        var y = travel > 0 ? Math.round(host.scrollTop * travel / maxScroll) : 0;
+        bar.style.top = top + 'px';
+        bar.style.height = height + 'px';
+        thumb.style.height = thumbH + 'px';
+        thumb.style.transform = 'translateY(' + y + 'px)';
+        bar.classList.remove('hidden');
+    }
+
+    function bindPaneScrollbar()
+    {
+        var bar = document.getElementById('pane-scrollbar');
+        var thumb = document.getElementById('pane-scroll-thumb');
+        if (!bar || !thumb) { return; }
+
+        document.addEventListener('scroll', function (ev)
+        {
+            if (ev.target === document.getElementById('props') ||
+                ev.target === document.querySelector('.viewcfg') ||
+                ev.target && ev.target.id === 'xform')
+            {
+                refreshPaneScrollbar();
+            }
+        }, true);
+        global.addEventListener('resize', refreshPaneScrollbar);
+        if (global.ResizeObserver)
+        {
+            var ro = new global.ResizeObserver(refreshPaneScrollbar);
+            ['props', 'viewcfg', 'xform'].forEach(function (name)
+            {
+                var el = document.getElementById(name) || document.querySelector('.' + name);
+                if (el) { ro.observe(el); }
+            });
+        }
+        var side = document.getElementById('sidebar');
+        if (side && global.MutationObserver)
+        {
+            var mo = new global.MutationObserver(refreshPaneScrollbar);
+            mo.observe(side, { subtree: true, childList: true, attributes: true,
+                attributeFilter: ['class', 'style', 'hidden'] });
+        }
+        refreshPaneScrollbar();
     }
 
     /* 侧栏 Tab：图层属性 / 视图设置 共用一块区域 */
@@ -8623,6 +8660,7 @@
              * 展平会挤掉上方的配准控件（N-N / ICP）。用户可点标题展开。 */
             if (name === 'xform' && setMatrixOpen) { setMatrixOpen(false); }
             syncTabPanelMax();
+            refreshPaneScrollbar();
         }
 
         for (var k = 0; k < tabs.length; k++)
@@ -8649,29 +8687,61 @@
 
         if (side && grip)
         {
-            grip.addEventListener('mousedown', function (ev)
+            var bar = document.getElementById('pane-scrollbar');
+            var thumb = document.getElementById('pane-scroll-thumb');
+
+            grip.addEventListener('pointerdown', function (ev)
             {
                 ev.preventDefault();
-                var startX = ev.clientX;
+                var onThumb = !!(thumb && ev.target === thumb);
+                var startX = ev.clientX, startY = ev.clientY;
                 var startW = side.getBoundingClientRect().width;
-                grip.classList.add('dragging');
+                var host = onThumb ? paneScrollTarget() : null;
+                var startTop = host ? host.scrollTop : 0;
+                var br = bar ? bar.getBoundingClientRect() : null;
+                var travel = br && thumb ? br.height - thumb.getBoundingClientRect().height : 0;
+                var maxScroll = host ? host.scrollHeight - host.clientHeight : 0;
+                var mode = '';
+                if (grip.setPointerCapture) { grip.setPointerCapture(ev.pointerId); }
 
                 function move(e2)
                 {
-                    var w = Math.max(220, Math.min(620, startW + (e2.clientX - startX)));
-                    side.style.flex = '0 0 ' + w + 'px';
-                    side.style.width = w + 'px';
+                    var dx = e2.clientX - startX, dy = e2.clientY - startY;
+                    if (!mode)
+                    {
+                        if (Math.abs(dx) >= 3 && Math.abs(dx) >= Math.abs(dy)) { mode = 'width'; }
+                        else if (onThumb && Math.abs(dy) >= 3 && Math.abs(dy) > Math.abs(dx)) { mode = 'scroll'; }
+                        else { return; }
+                        grip.classList.toggle('dragging', mode === 'width');
+                        if (bar) { bar.classList.toggle('dragging', mode === 'scroll'); }
+                    }
+                    if (mode === 'width')
+                    {
+                        var w = Math.max(220, Math.min(620, startW + dx));
+                        side.style.flex = '0 0 ' + w + 'px';
+                        side.style.width = w + 'px';
+                        refreshPaneScrollbar();
+                    }
+                    else if (mode === 'scroll' && host && travel > 0)
+                    {
+                        host.scrollTop = Math.max(0, Math.min(maxScroll,
+                            startTop + dy * maxScroll / travel));
+                        refreshPaneScrollbar();
+                    }
                 }
 
                 function up()
                 {
                     grip.classList.remove('dragging');
-                    document.removeEventListener('mousemove', move);
-                    document.removeEventListener('mouseup', up);
+                    if (bar) { bar.classList.remove('dragging'); }
+                    document.removeEventListener('pointermove', move);
+                    document.removeEventListener('pointerup', up);
+                    document.removeEventListener('pointercancel', up);
                 }
 
-                document.addEventListener('mousemove', move);
-                document.addEventListener('mouseup', up);
+                document.addEventListener('pointermove', move);
+                document.addEventListener('pointerup', up);
+                document.addEventListener('pointercancel', up);
             });
         }
 
@@ -9159,5 +9229,6 @@
     global.MV.ui.installAppMethods = installDndMethods;
 
     bindSidebarResize();
+    bindPaneScrollbar();
 
 })(window);

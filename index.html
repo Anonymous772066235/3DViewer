@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.7" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.7" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.7" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.7" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.7" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.7" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.8" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.8" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.8" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.8" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.8" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.8" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -590,11 +590,14 @@
 
             </aside>
 
-        <div id="sidebar-resizer" title="拖动调整侧栏宽度"></div>
+        <div id="sidebar-resizer" title="拖动调整侧栏宽度">
+            <div id="pane-scrollbar" class="pane-scrollbar hidden" aria-hidden="true">
+                <div id="pane-scroll-thumb" class="pane-scroll-thumb"></div>
+            </div>
+        </div>
 
         <div id="view-area">
             <canvas id="gl"></canvas>
-            <canvas id="hud" aria-hidden="true"></canvas>
             <div id="drop-zone-a" class="drop-zone left"><span id="drop-label-a">松开导入到左侧 (A)</span></div>
             <div id="drop-zone-b" class="drop-zone right"><span>松开导入到右侧 (B)</span></div>
             <div class="view-tag left" id="tag-left">左侧 (A)</div>
@@ -602,15 +605,15 @@
             <div id="split-line"></div>
             <div id="drop-hint">拖拽Mesh或点云到左侧或右侧</div>
 
-            <!-- 每个视口右下角的比例尺 + 像素尺寸；由 App.updateScaleHud() 按 rect 定位 -->
-            <div class="scale-hud" id="scale-hud-0">
-                <span class="hud-bar"></span>
-                <span class="hud-label"></span>
+            <!-- 每个视口右下角的比例尺 + 像素尺寸；由 App.updateViewportScale() 按 rect 定位 -->
+            <div class="viewport-scale" id="viewport-scale-0">
+                <span class="viewport-scale-bar"></span>
+                <span class="viewport-scale-label"></span>
             </div>
             <div class="scale-px" id="scale-px-0"></div>
-            <div class="scale-hud" id="scale-hud-1">
-                <span class="hud-bar"></span>
-                <span class="hud-label"></span>
+            <div class="viewport-scale" id="viewport-scale-1">
+                <span class="viewport-scale-bar"></span>
+                <span class="viewport-scale-label"></span>
             </div>
             <div class="scale-px" id="scale-px-1"></div>
 
@@ -876,14 +879,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.7"></script>
-    <script src="js/worker_io.js?v=1.0.5.7"></script>
-    <script src="js/algo.js?v=1.0.5.7"></script>
-    <script src="js/render.js?v=1.0.5.7"></script>
+    <script src="js/core.js?v=1.0.5.8"></script>
+    <script src="js/algo.js?v=1.0.5.8"></script>
+    <script src="js/worker_io.js?v=1.0.5.8"></script>
+    <script src="js/render.js?v=1.0.5.8"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.7"></script>
-    <script src="js/ui.js?v=1.0.5.7"></script>
-    <script src="js/app.js?v=1.0.5.7"></script>
+    <script src="js/optimize.js?v=1.0.5.8"></script>
+    <script src="js/ui.js?v=1.0.5.8"></script>
+    <script src="js/app.js?v=1.0.5.8"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

@@ -1,492 +1,420 @@
-/* [L3·算法] algo.js — 裁剪 / 拾取 / ICP / Super4PCS
- * 依赖：core（MV.math）
- * 禁止：GL / MV.app 状态（App 方法经 installAppMethods 注入）
- * 导出：MV.algo / MV.icp / MV.kdtree
- */
+/* [L3·算法] algo.js — 无 DOM 的拾取/ICP/Super4PCS 纯算法
+ * 依赖：core.js（MV.math）；主线程与 Worker 共用，禁止引用 MV.app。 */
 (function (global)
 {
     'use strict';
 
     global.MV = global.MV || {};
 
-    /* ---- 分层契约：本层不直接碰 UI，通过 app 注入的 hooks 通知 ---- */
-    var hooks = {
-        notify: function () {},
-        refreshTree: function () {},
-        refreshProps: function () {},
-        renderPickBar: function () {},
-        releaseGpu: function () {}, // 由上层释放某图层的显存（裁剪应用后回收源图层）
-        canvas: null,               // 由界面层提供，返回主 canvas
-        createOverlay: null,        // 由界面层创建裁剪选择框
-        syncSegButtons: null        // 由界面层同步裁剪按钮状态
-    };
+    var PICK_GRID_N = 8;
+    var PICK_GRID_MIN_TRIS = 4000;
+    var PICK_GRID_MIN_POINTS = 20000;
 
-    function bindHooks(h)
+    /* pos 为顶点表，o0/o1/o2 是三个顶点在表中的 float 偏移。 */
+    function rayTriangle(ox, oy, oz, dx, dy, dz, pos, o0, o1, o2)
     {
-        if (!h) { return; }
-        // 遍历注入对象（而不是 hooks 自身），否则新增的 hook 永远进不来
-        for (var k in h)
+        var ax = pos[o0], ay = pos[o0 + 1], az = pos[o0 + 2];
+        var e1x = pos[o1] - ax, e1y = pos[o1 + 1] - ay, e1z = pos[o1 + 2] - az;
+        var e2x = pos[o2] - ax, e2y = pos[o2 + 1] - ay, e2z = pos[o2 + 2] - az;
+
+        var px = dy * e2z - dz * e2y;
+        var py = dz * e2x - dx * e2z;
+        var pz = dx * e2y - dy * e2x;
+        var det = e1x * px + e1y * py + e1z * pz;
+        if (det > -1e-12 && det < 1e-12) { return -1; }
+        var inv = 1 / det;
+
+        var tx = ox - ax, ty = oy - ay, tz = oz - az;
+        var u = (tx * px + ty * py + tz * pz) * inv;
+        if (u < 0 || u > 1) { return -1; }
+
+        var qx = ty * e1z - tz * e1y;
+        var qy = tz * e1x - tx * e1z;
+        var qz = tx * e1y - ty * e1x;
+        var v = (dx * qx + dy * qy + dz * qz) * inv;
+        if (v < 0 || u + v > 1) { return -1; }
+
+        var t = (e2x * qx + e2y * qy + e2z * qz) * inv;
+        return t > 1e-6 ? t : -1;
+    }
+
+    function rayAabbRange(ox, oy, oz, dx, dy, dz, mnx, mny, mnz, mxx, mxy, mxz)
+    {
+        var t0 = 0, t1 = Infinity;
+        function axis(o, d, lo, hi)
         {
-            if (typeof h[k] === 'function')
+            if (Math.abs(d) < 1e-12) { return o >= lo && o <= hi; }
+            var a = (lo - o) / d, b = (hi - o) / d;
+            if (a > b) { var q = a; a = b; b = q; }
+            if (a > t0) { t0 = a; }
+            if (b < t1) { t1 = b; }
+            return t1 >= t0;
+        }
+        if (!axis(ox, dx, mnx, mxx)) { return null; }
+        if (!axis(oy, dy, mny, mxy)) { return null; }
+        if (!axis(oz, dz, mnz, mxz)) { return null; }
+        return [t0, t1];
+    }
+
+    function rayAabb(ox, oy, oz, dx, dy, dz, mnx, mny, mnz, mxx, mxy, mxz)
+    {
+        var r = rayAabbRange(ox, oy, oz, dx, dy, dz, mnx, mny, mnz, mxx, mxy, mxz);
+        return !!r && r[1] >= r[0];
+    }
+
+    /* 网格索引用 CSR：offsets + triIds，避免 Array<Array> 的 GC 与重复 push。 */
+    function buildPickGrid(positions, remap, tri, N)
+    {
+        N = N || PICK_GRID_N;
+        var cells = N * N * N;
+        var mnx = Infinity, mny = Infinity, mnz = Infinity;
+        var mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+        for (var p = 0; p < positions.length; p += 3)
+        {
+            var x = positions[p], y = positions[p + 1], z = positions[p + 2];
+            if (x < mnx) { mnx = x; } if (x > mxx) { mxx = x; }
+            if (y < mny) { mny = y; } if (y > mxy) { mxy = y; }
+            if (z < mnz) { mnz = z; } if (z > mxz) { mxz = z; }
+        }
+        var sx = ((mxx - mnx) / N) || 1;
+        var sy = ((mxy - mny) / N) || 1;
+        var sz = ((mxz - mnz) / N) || 1;
+        var rng = [0, 0, 0, 0, 0, 0];
+
+        function triRange(t)
+        {
+            var t3 = t * 3;
+            var a = (remap ? remap[t3] : t3) * 3;
+            var b = (remap ? remap[t3 + 1] : t3 + 1) * 3;
+            var c = (remap ? remap[t3 + 2] : t3 + 2) * 3;
+            if (a === b || b === c || c === a) { return false; }
+            var x0 = Math.min(positions[a], positions[b], positions[c]);
+            var x1 = Math.max(positions[a], positions[b], positions[c]);
+            var y0 = Math.min(positions[a + 1], positions[b + 1], positions[c + 1]);
+            var y1 = Math.max(positions[a + 1], positions[b + 1], positions[c + 1]);
+            var z0 = Math.min(positions[a + 2], positions[b + 2], positions[c + 2]);
+            var z1 = Math.max(positions[a + 2], positions[b + 2], positions[c + 2]);
+            rng[0] = Math.min(N - 1, Math.max(0, Math.floor((x0 - mnx) / sx)));
+            rng[1] = Math.min(N - 1, Math.max(0, Math.floor((x1 - mnx) / sx)));
+            rng[2] = Math.min(N - 1, Math.max(0, Math.floor((y0 - mny) / sy)));
+            rng[3] = Math.min(N - 1, Math.max(0, Math.floor((y1 - mny) / sy)));
+            rng[4] = Math.min(N - 1, Math.max(0, Math.floor((z0 - mnz) / sz)));
+            rng[5] = Math.min(N - 1, Math.max(0, Math.floor((z1 - mnz) / sz)));
+            return true;
+        }
+
+        var counts = new Uint32Array(cells);
+        for (var t0 = 0; t0 < tri; t0++)
+        {
+            if (!triRange(t0)) { continue; }
+            for (var ci = rng[0]; ci <= rng[1]; ci++)
             {
-                hooks[k] = h[k];
-            }
-        }
-    }
-
-    /* ==================== 三维裁剪（原 segment.js） ==================== */
-
-    // ===== 功能开关：改 false 即整体关闭 =====
-    var ENABLE_SEGMENT = true;
-    if (!ENABLE_SEGMENT)
-    {
-        return;
-    }
-
-    var NS = 'http://www.w3.org/2000/svg';
-    var overlay = null;
-    var rectEl = null;
-    var polyEl = null;
-
-    var mode = null;          // 'rect' | 'poly' | null
-    var rect = null;          // {x0,y0,x1,y1}（CSS px，相对画布左上角）
-    var poly = [];            // [{x,y}] CSS px
-    var dragging = false;
-    var startPt = null;
-    var preview = null;       // { layer, seg, rem, planes } —— planes 记录每次追加的棱柱
-    var pendingAppend = false; // 等待用户框选「第二块」
-
-    function app()
-    {
-        return global.MV && global.MV.app;
-    }
-
-    function say(msg)
-    {
-        try
-        {
-            hooks.notify(msg);
-        }
-        catch (e)
-        {
-            /* ignore */
-        }
-    }
-
-    function toCanvasCSS(ev)
-    {
-        // canvas 由界面层提供（algo 不碰 DOM）
-        var cv = hooks.canvas ? hooks.canvas() : null;
-        if (!cv)
-        {
-            return { x: 0, y: 0 };
-        }
-        var r = cv.getBoundingClientRect();
-        return { x: ev.clientX - r.left, y: ev.clientY - r.top };
-    }
-
-    function ensureOverlay()
-    {
-        if (overlay)
-        {
-            return overlay;
-        }
-        // 选择框由界面层创建（ui.createSegOverlay），algo 只拿引用做几何绘制
-        var made = hooks.createOverlay ? hooks.createOverlay() : null;
-        if (!made)
-        {
-            return null;
-        }
-        overlay = made.overlay;
-        rectEl = made.rect;
-        polyEl = made.poly;
-
-        bindEvents();
-        return overlay;
-    }
-
-    /* 选择框是否吃指针事件：
-     *   true  → 框选中，锁住相机（事件被 overlay 接走）
-     *   false → 选区已定，事件穿透到 canvas，可以自由转视角看高亮 */
-    function setOverlayInteractive(on)
-    {
-        if (!overlay)
-        {
-            return;
-        }
-        overlay.style.pointerEvents = on ? 'auto' : 'none';
-        overlay.style.cursor = on ? 'crosshair' : '';
-        if (hooks.cameraLock)
-        {
-            hooks.cameraLock(!!on);
-        }
-    }
-
-    function redrawShape()
-    {
-        if (!overlay)
-        {
-            return;
-        }
-        if (mode === 'rect' && rect)
-        {
-            var x = Math.min(rect.x0, rect.x1);
-            var y = Math.min(rect.y0, rect.y1);
-            rectEl.setAttribute('x', x);
-            rectEl.setAttribute('y', y);
-            rectEl.setAttribute('width', Math.abs(rect.x1 - rect.x0));
-            rectEl.setAttribute('height', Math.abs(rect.y1 - rect.y0));
-            rectEl.style.display = '';
-        }
-        else
-        {
-            rectEl.style.display = 'none';
-        }
-
-        if (mode === 'poly' && poly.length)
-        {
-            var pts = poly.map(function (p) { return p.x + ',' + p.y; }).join(' ');
-            polyEl.setAttribute('points', pts);
-            polyEl.style.display = '';
-        }
-        else
-        {
-            polyEl.style.display = 'none';
-        }
-    }
-
-    /* 只清「正在拖拽的临时形状」，不动已算出的 preview
-     * （preview 的清空由 setMode(null) / computePreview 的空结果 / applySplit 负责） */
-    function clearShape()
-    {
-        rect = null;
-        poly = [];
-        dragging = false;
-        if (rectEl) { rectEl.style.display = 'none'; }
-        if (polyEl) { polyEl.style.display = 'none'; }
-    }
-
-    /* ---------------- 模式切换 ---------------- */
-
-    function setMode(m)
-    {
-        // 幂等：已是目标模式则不变，避免重复点「矩形选择」清空已有选区或退出
-        if (mode === m)
-        {
-            return;
-        }
-        ensureOverlay();
-        mode = m;
-        /* 裁剪栏显隐/选区形状由 DOM 承担，HUD 模式下需同步重绘 */
-        var aa = app();
-        if (aa && aa.scheduleHud) { aa.scheduleHud(); }
-
-        if (!m)
-        {
-            clearShape();
-            preview = null;
-            pendingAppend = false;
-            setOverlayInteractive(false);
-            var a0 = app();
-            if (a0 && a0.renderer)
-            {
-                a0.renderer.setPreview(null);
-                a0.markDirty();
-            }
-            syncButtons();
-            return;
-        }
-
-        var a = app();
-        if (!a)
-        {
-            return;
-        }
-        var layer = a.getSelected();
-        if (!layer)
-        {
-            // 未选中时自动选中第一个可见的可裁剪图层，降低使用门槛
-            // （不再要求用户先手动去场景树里点一下）
-            for (var i = 0; i < a.layers.length; i++)
-            {
-                var cand = a.layers[i];
-                if ((cand.kind === 'mesh' || cand.kind === 'points') && cand.visible !== false)
+                for (var cj = rng[2]; cj <= rng[3]; cj++)
                 {
-                    layer = cand;
-                    if (typeof a.selectLayer === 'function')
+                    for (var ck = rng[4]; ck <= rng[5]; ck++)
                     {
-                        a.selectLayer(cand.id);
+                        counts[(ci * N + cj) * N + ck]++;
                     }
-                    else
-                    {
-                        a.selectedId = cand.id;
-                    }
-                    break;
                 }
             }
         }
-        if (!layer)
+
+        var offsets = new Uint32Array(cells + 1);
+        for (var k = 0; k < cells; k++) { offsets[k + 1] = offsets[k] + counts[k]; }
+        var cursor = new Uint32Array(cells);
+        var triIds = new Uint32Array(offsets[cells]);
+        for (var t1 = 0; t1 < tri; t1++)
         {
-            say('请先导入要裁剪的网格或点云');
-            mode = null;
-            syncButtons();
-            return;
-        }
-
-        clearShape();
-        setOverlayInteractive(true);
-        syncButtons();
-        say(m === 'rect'
-            ? '矩形选择：拖动框选（松手预览），再点「应用拆分」'
-            : '多边形选择：单击加点，双击闭合，再点「应用拆分」（Esc 取消）');
-    }
-
-    function syncButtons()
-    {
-        if (hooks.syncSegButtons)
-        {
-            hooks.syncSegButtons(mode, !!preview);
-        }
-        if (hooks.segState)
-        {
-            hooks.segState({
-                visible: !!mode,
-                mode: mode,
-                hasPreview: hasPreview(),
-                count: selectionCount(),
-                canUndo: selectionCount() > 0,
-                appending: pendingAppend
-            });
-        }
-    }
-
-    /* ---------------- 屏幕 → 世界 ---------------- */
-
-    function mvpOf(vi)
-    {
-        var a = app();
-        var v = a.views[vi];
-        var M = global.MV.math.Mat4;
-        var vm = new Float32Array(16);
-        var pm = new Float32Array(16);
-        var mvp = new Float32Array(16);
-        v.camera.viewMatrix(vm);
-        v.camera.projMatrix(pm, v.w / Math.max(v.h, 1));
-        M.multiply(mvp, pm, vm);
-        return mvp;
-    }
-
-    function projectIndex(mvp, rect, pos, i, out)
-    {
-        var o = i * 3;
-        var x = pos[o], y = pos[o + 1], z = pos[o + 2];
-        var cx = mvp[0] * x + mvp[4] * y + mvp[8] * z + mvp[12];
-        var cy = mvp[1] * x + mvp[5] * y + mvp[9] * z + mvp[13];
-        var cz = mvp[2] * x + mvp[6] * y + mvp[10] * z + mvp[14];
-        var cw = mvp[3] * x + mvp[7] * y + mvp[11] * z + mvp[15];
-        if (!(cw > 1e-6))
-        {
-            return false;
-        }
-        out[0] = rect.x + (cx / cw * 0.5 + 0.5) * rect.w;      // 设备像素
-        out[1] = rect.y + (0.5 - cy / cw * 0.5) * rect.h;
-        out[2] = cz / cw;
-        return true;
-    }
-
-    function cross2(ax, ay, bx, by, cx, cy)
-    {
-        return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    }
-
-    /* 相邻重复点会让耳切产生退化三角形，闭合点也一并去掉 */
-    function cleanPolyPoints(pts)
-    {
-        var out = [];
-        for (var i = 0; i < pts.length; i++)
-        {
-            var p = pts[i];
-            var last = out[out.length - 1];
-            if (last && Math.abs(last.x - p.x) < 0.5 && Math.abs(last.y - p.y) < 0.5)
+            if (!triRange(t1)) { continue; }
+            for (var di = rng[0]; di <= rng[1]; di++)
             {
-                continue;
+                for (var dj = rng[2]; dj <= rng[3]; dj++)
+                {
+                    for (var dk = rng[4]; dk <= rng[5]; dk++)
+                    {
+                        var key = (di * N + dj) * N + dk;
+                        triIds[offsets[key] + cursor[key]++] = t1;
+                    }
+                }
             }
-            out.push(p);
         }
-        if (out.length > 1)
+        return { tri: tri, N: N, mnx: mnx, mny: mny, mnz: mnz,
+            sx: sx, sy: sy, sz: sz, offsets: offsets, triIds: triIds,
+            gen: 1, stamp: new Uint32Array(tri) };
+    }
+
+    function setHitFromTri(pos, remap, t, tt, eye, dir)
+    {
+        var t3 = t * 3;
+        var o0 = (remap ? remap[t3] : t3) * 3;
+        var o1 = (remap ? remap[t3 + 1] : t3 + 1) * 3;
+        var o2 = (remap ? remap[t3 + 2] : t3 + 2) * 3;
+        var e1x = pos[o1] - pos[o0], e1y = pos[o1 + 1] - pos[o0 + 1], e1z = pos[o1 + 2] - pos[o0 + 2];
+        var e2x = pos[o2] - pos[o0], e2y = pos[o2 + 1] - pos[o0 + 1], e2z = pos[o2 + 2] - pos[o0 + 2];
+        var nx = e1y * e2z - e1z * e2y;
+        var ny = e1z * e2x - e1x * e2z;
+        var nz = e1x * e2y - e1y * e2x;
+        var nl = Math.sqrt(nx * nx + ny * ny + nz * nz) || 1;
+        return {
+            t: tt, tri: t,
+            pos: [eye[0] + dir[0] * tt, eye[1] + dir[1] * tt, eye[2] + dir[2] * tt],
+            normal: [nx / nl, ny / nl, nz / nl]
+        };
+    }
+
+    function pickMesh(eye, dir, pos, remap, tri, grid)
+    {
+        var bestT = Infinity, best = null;
+        function test(t)
         {
-            var first = out[0];
-            var end = out[out.length - 1];
-            if (Math.abs(first.x - end.x) < 0.5 && Math.abs(first.y - end.y) < 0.5)
+            var tt = rayTriangle(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2],
+                pos, (remap ? remap[t * 3] : t * 3) * 3,
+                (remap ? remap[t * 3 + 1] : t * 3 + 1) * 3,
+                (remap ? remap[t * 3 + 2] : t * 3 + 2) * 3);
+            if (tt > 0 && tt < bestT)
             {
-                out.pop();
+                bestT = tt;
+                best = setHitFromTri(pos, remap, t, tt, eye, dir);
+            }
+        }
+
+        if (tri < PICK_GRID_MIN_TRIS || !grid)
+        {
+            for (var t = 0; t < tri; t++) { test(t); }
+            return best;
+        }
+
+        var g = grid;
+        g.gen++;
+        if (g.gen === 0xffffffff) { g.stamp.fill(0); g.gen = 1; }
+        var span = rayAabbRange(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2],
+            g.mnx, g.mny, g.mnz,
+            g.mnx + g.N * g.sx, g.mny + g.N * g.sy, g.mnz + g.N * g.sz);
+        if (!span) { return null; }
+        var tEnter = Math.max(span[0], 0), tExit = span[1];
+        if (tEnter > tExit) { return null; }
+
+        var eps = 1e-9;
+        var px = eye[0] + dir[0] * (tEnter + eps);
+        var py = eye[1] + dir[1] * (tEnter + eps);
+        var pz = eye[2] + dir[2] * (tEnter + eps);
+        var ci = Math.min(g.N - 1, Math.max(0, Math.floor((px - g.mnx) / g.sx)));
+        var cj = Math.min(g.N - 1, Math.max(0, Math.floor((py - g.mny) / g.sy)));
+        var ck = Math.min(g.N - 1, Math.max(0, Math.floor((pz - g.mnz) / g.sz)));
+
+        function boundary(i, min, origin, size, d)
+        {
+            if (Math.abs(d) < 1e-12) { return Infinity; }
+            var v = d > 0 ? (min + (i + 1) * size - origin) / d
+                          : (min + i * size - origin) / d;
+            return v < 0 ? 0 : v;
+        }
+        var tMaxX = boundary(ci, g.mnx, eye[0], g.sx, dir[0]);
+        var tMaxY = boundary(cj, g.mny, eye[1], g.sy, dir[1]);
+        var tMaxZ = boundary(ck, g.mnz, eye[2], g.sz, dir[2]);
+        var tDeltaX = Math.abs(dir[0]) < 1e-12 ? Infinity : g.sx / Math.abs(dir[0]);
+        var tDeltaY = Math.abs(dir[1]) < 1e-12 ? Infinity : g.sy / Math.abs(dir[1]);
+        var tDeltaZ = Math.abs(dir[2]) < 1e-12 ? Infinity : g.sz / Math.abs(dir[2]);
+        var stepX = dir[0] > 0 ? 1 : -1;
+        var stepY = dir[1] > 0 ? 1 : -1;
+        var stepZ = dir[2] > 0 ? 1 : -1;
+        var guard = 0;
+
+        while (ci >= 0 && ci < g.N && cj >= 0 && cj < g.N && ck >= 0 && ck < g.N &&
+               tEnter <= tExit && tEnter <= bestT && guard++ < 64)
+        {
+            var key = (ci * g.N + cj) * g.N + ck;
+            for (var q = g.offsets[key]; q < g.offsets[key + 1]; q++)
+            {
+                var id = g.triIds[q];
+                if (g.stamp[id] === g.gen) { continue; }
+                g.stamp[id] = g.gen;
+                test(id);
+            }
+            var next = Math.min(tMaxX, tMaxY, tMaxZ);
+            if (!(next <= tExit && next <= bestT)) { break; }
+            if (tMaxX <= tMaxY && tMaxX <= tMaxZ) { ci += stepX; tMaxX += tDeltaX; }
+            else if (tMaxY <= tMaxZ) { cj += stepY; tMaxY += tDeltaY; }
+            else { ck += stepZ; tMaxZ += tDeltaZ; }
+            tEnter = next;
+        }
+        return best;
+    }
+
+    /* 点云索引：每点只落一个格子，用格子紧包围盒做射线粗筛。 */
+    function buildPointGrid(positions, count, N)
+    {
+        N = N || PICK_GRID_N;
+        var cells = N * N * N;
+        var mnx = Infinity, mny = Infinity, mnz = Infinity;
+        var mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
+        for (var i = 0; i < count; i++)
+        {
+            var x = positions[i * 3], y = positions[i * 3 + 1], z = positions[i * 3 + 2];
+            if (x < mnx) { mnx = x; } if (x > mxx) { mxx = x; }
+            if (y < mny) { mny = y; } if (y > mxy) { mxy = y; }
+            if (z < mnz) { mnz = z; } if (z > mxz) { mxz = z; }
+        }
+        var sx = ((mxx - mnx) / N) || 1;
+        var sy = ((mxy - mny) / N) || 1;
+        var sz = ((mxz - mnz) / N) || 1;
+        var counts = new Uint32Array(cells);
+        var ids = new Uint32Array(count);
+        for (var p = 0; p < count; p++)
+        {
+            var ci = Math.min(N - 1, Math.max(0, Math.floor((positions[p * 3] - mnx) / sx)));
+            var cj = Math.min(N - 1, Math.max(0, Math.floor((positions[p * 3 + 1] - mny) / sy)));
+            var ck = Math.min(N - 1, Math.max(0, Math.floor((positions[p * 3 + 2] - mnz) / sz)));
+            ids[p] = (ci * N + cj) * N + ck;
+            counts[ids[p]]++;
+        }
+        var offsets = new Uint32Array(cells + 1);
+        for (var k = 0; k < cells; k++) { offsets[k + 1] = offsets[k] + counts[k]; }
+        var cursor = new Uint32Array(cells);
+        var pointIds = new Uint32Array(count);
+        var box = new Float32Array(cells * 6);
+        for (var b = 0; b < cells; b++)
+        {
+            box[b * 6] = box[b * 6 + 1] = box[b * 6 + 2] = Infinity;
+            box[b * 6 + 3] = box[b * 6 + 4] = box[b * 6 + 5] = -Infinity;
+        }
+        for (var q = 0; q < count; q++)
+        {
+            var key = ids[q];
+            var slot = cursor[key]++;
+            pointIds[offsets[key] + slot] = q;
+            var o = key * 6;
+            var px2 = positions[q * 3], py2 = positions[q * 3 + 1], pz2 = positions[q * 3 + 2];
+            if (px2 < box[o]) { box[o] = px2; } if (px2 > box[o + 3]) { box[o + 3] = px2; }
+            if (py2 < box[o + 1]) { box[o + 1] = py2; } if (py2 > box[o + 4]) { box[o + 4] = py2; }
+            if (pz2 < box[o + 2]) { box[o + 2] = pz2; } if (pz2 > box[o + 5]) { box[o + 5] = pz2; }
+        }
+        return { N: N, offsets: offsets, pointIds: pointIds, box: box };
+    }
+
+    function pickPoints(eye, dir, pos, count, shape, camB, normals, tags, scalars, grid)
+    {
+        var core = shape.core, arm = shape.arm, thick = shape.thick;
+        var bestCross = Infinity, bestT = Infinity, bestPi = -1;
+
+        function test(pi)
+        {
+            var ax = pos[pi * 3] - eye[0];
+            var ay = pos[pi * 3 + 1] - eye[1];
+            var az = pos[pi * 3 + 2] - eye[2];
+            var tp = ax * dir[0] + ay * dir[1] + az * dir[2];
+            if (tp <= 0) { return; }
+            var ddx = ax - dir[0] * tp, ddy = ay - dir[1] * tp, ddz = az - dir[2] * tp;
+            var au, av;
+            if (camB)
+            {
+                au = Math.abs(ddx * camB.right[0] + ddy * camB.right[1] + ddz * camB.right[2]);
+                av = Math.abs(ddx * camB.up[0] + ddy * camB.up[1] + ddz * camB.up[2]);
+            }
+            else
+            {
+                au = av = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
+            }
+            var dist;
+            if (au * au + av * av <= core * core) { dist = Math.sqrt(au * au + av * av); }
+            else
+            {
+                if (au > arm || av > arm) { return; }
+                if (au <= thick) { dist = av; }
+                else if (av <= thick) { dist = au; }
+                else { return; }
+            }
+            if (dist < bestCross || (dist === bestCross && tp < bestT))
+            {
+                bestCross = dist; bestT = tp; bestPi = pi;
+            }
+        }
+
+        if (count >= PICK_GRID_MIN_POINTS && grid)
+        {
+            var radius = Math.max(core, arm, thick);
+            var cells = grid.offsets.length - 1;
+            for (var k = 0; k < cells; k++)
+            {
+                var o = k * 6;
+                if (grid.offsets[k] === grid.offsets[k + 1]) { continue; }
+                if (!rayAabb(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2],
+                        grid.box[o] - radius, grid.box[o + 1] - radius, grid.box[o + 2] - radius,
+                        grid.box[o + 3] + radius, grid.box[o + 4] + radius, grid.box[o + 5] + radius))
+                {
+                    continue;
+                }
+                for (var q = grid.offsets[k]; q < grid.offsets[k + 1]; q++) { test(grid.pointIds[q]); }
+            }
+        }
+        else
+        {
+            for (var p = 0; p < count; p++) { test(p); }
+        }
+
+        if (bestPi < 0) { return null; }
+        var out = {
+            t: bestT, index: bestPi,
+            pos: [pos[bestPi * 3], pos[bestPi * 3 + 1], pos[bestPi * 3 + 2]],
+            normal: normals ? [normals[bestPi * 3], normals[bestPi * 3 + 1], normals[bestPi * 3 + 2]] : [0, 0, 1],
+            tag: tags && tags.length > bestPi ? tags[bestPi] : null,
+            scalars: null
+        };
+        if (scalars && scalars.length)
+        {
+            out.scalars = [];
+            for (var s = 0; s < scalars.length; s++)
+            {
+                out.scalars.push({ name: scalars[s].name, value: scalars[s].values ? scalars[s].values[bestPi] : null });
             }
         }
         return out;
     }
 
-    function pointInTri(px, py, a, b, c)
+    function pickScene(eye, dir, layers, scenes)
     {
-        var EPS = 1e-6;
-        var c1 = cross2(a.x, a.y, b.x, b.y, px, py);
-        var c2 = cross2(b.x, b.y, c.x, c.y, px, py);
-        var c3 = cross2(c.x, c.y, a.x, a.y, px, py);
-        var neg = c1 < -EPS || c2 < -EPS || c3 < -EPS;
-        var pos = c1 > EPS || c2 > EPS || c3 > EPS;
-        return !(neg && pos);
-    }
-
-    /* 简单多边形耳切三角化：凹多边形拆成多块凸三角形，
-     * 每块仍转成棱柱半空间，保持选区与相机状态无关。 */
-    function triangulatePoly(pts)
-    {
-        var p = cleanPolyPoints(pts);
-        var n = p.length;
-        if (n < 3) { return []; }
-
-        var area = 0;
-        for (var i = 0; i < n; i++)
+        var bestT = Infinity, best = null;
+        for (var i = 0; i < layers.length; i++)
         {
-            var q = p[(i + 1) % n];
-            area += p[i].x * q.y - q.x * p[i].y;
-        }
-        var idx = [];
-        for (var k = 0; k < n; k++) { idx.push(k); }
-        if (area < 0) { idx.reverse(); }
-
-        var triangles = [];
-        var guard = n * n;
-        while (idx.length > 3 && guard-- > 0)
-        {
-            var cut = false;
-            var len = idx.length;
-            for (var e = 0; e < len; e++)
+            var req = layers[i];
+            var sc = scenes[req.id];
+            if (!sc) { continue; }
+            var hit = null;
+            if (sc.kind === 'mesh')
             {
-                var ia = idx[(e - 1 + len) % len];
-                var ib = idx[e];
-                var ic = idx[(e + 1) % len];
-                var a = p[ia], b = p[ib], c = p[ic];
-                if (cross2(a.x, a.y, b.x, b.y, c.x, c.y) <= 1e-6) { continue; }
-
-                var occupied = false;
-                for (var j = 0; j < len; j++)
+                hit = pickMesh(eye, dir, sc.positions, sc.remap, sc.count, sc.grid);
+                if (hit && hit.t > 0 && hit.t < bestT)
                 {
-                    var k2 = idx[j];
-                    if (k2 === ia || k2 === ib || k2 === ic) { continue; }
-                    if (pointInTri(p[k2].x, p[k2].y, a, b, c))
-                    {
-                        occupied = true;
-                        break;
-                    }
+                    bestT = hit.t;
+                    best = { layerId: req.id, pos: hit.pos, normal: hit.normal, tri: hit.tri };
                 }
-                if (occupied) { continue; }
-
-                triangles.push([a, b, c]);
-                idx.splice(e, 1);
-                cut = true;
-                break;
             }
-            if (!cut) { break; }
-        }
-        if (idx.length === 3)
-        {
-            triangles.push([p[idx[0]], p[idx[1]], p[idx[2]]]);
-        }
-        return triangles;
-    }
-
-    /* 选择区域（CSS px）→ 统一为点数组 */
-    function selPoints()
-    {
-        if (mode === 'rect' && rect)
-        {
-            var x0 = Math.min(rect.x0, rect.x1), x1 = Math.max(rect.x0, rect.x1);
-            var y0 = Math.min(rect.y0, rect.y1), y1 = Math.max(rect.y0, rect.y1);
-            return [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
-        }
-        if (mode === 'poly' && poly.length >= 3)
-        {
-            return cleanPolyPoints(poly);
-        }
-        return null;
-    }
-
-    /* 三角形 → 过视点的棱柱平面（内侧 = dot(n,p) <= d） */
-    function prismPlanes(tri)
-    {
-        var V = global.MV.math.Vec3;
-        var a = app();
-        var vi = a.lastActiveView >= 0 ? a.lastActiveView : 0;
-        var cam = a.views[vi].camera;
-        var rect = a.views[vi].rect;
-        var dpr = a.dpr || 1;
-        var eye = cam.getPosition();
-        var b = cam.basis();
-        var tanH = Math.tan(cam.fov * 0.5);
-        var aspect = rect.w / Math.max(rect.h, 1);
-
-        function dirOf(p)
-        {
-            var nx = (p.x * dpr - rect.x) / Math.max(rect.w, 1) * 2 - 1;
-            var ny = 1 - (p.y * dpr - rect.y) / Math.max(rect.h, 1) * 2;
-            return V.normalize([
-                b.forward[0] + b.right[0] * nx * tanH * aspect + b.up[0] * ny * tanH,
-                b.forward[1] + b.right[1] * nx * tanH * aspect + b.up[1] * ny * tanH,
-                b.forward[2] + b.right[2] * nx * tanH * aspect + b.up[2] * ny * tanH
-            ]);
-        }
-
-        var center = dirOf({
-            x: (tri[0].x + tri[1].x + tri[2].x) / 3,
-            y: (tri[0].y + tri[1].y + tri[2].y) / 3
-        });
-
-        var planes = [];
-        for (var i = 0; i < 3; i++)
-        {
-            var d0 = dirOf(tri[i]);
-            var d1 = dirOf(tri[(i + 1) % 3]);
-            var raw = V.cross(d0, d1);
-            var len = Math.sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
-            if (len < 1e-9) { return null; }
-            var n = [raw[0] / len, raw[1] / len, raw[2] / len];
-            // 内侧判据为 dot(n,p) <= d，n 必须指向三角形外侧
-            if (V.dot(n, center) > 0)
+            else
             {
-                n = [-n[0], -n[1], -n[2]];
+                hit = pickPoints(eye, dir, sc.positions, sc.count, req.shape, req.camB,
+                    sc.normals, sc.tags, sc.scalars, sc.pointGrid);
+                /* 点云沿用旧语义：命中即覆盖先前 bestT，按十字中心距离优先。 */
+                if (hit)
+                {
+                    bestT = hit.t;
+                    best = { layerId: req.id, pos: hit.pos, normal: hit.normal,
+                        tag: hit.tag, scalars: hit.scalars, index: hit.index, tri: -1 };
+                }
             }
-            planes.push({ n: n, d: V.dot(n, eye) });
         }
-        return planes;
-    }
-
-    /* 一次框选 → 若干凸块；每块是一组三角棱柱平面 */
-    function selectionPieces(sel)
-    {
-        var tris = triangulatePoly(sel);
-        var pieces = [];
-        for (var i = 0; i < tris.length; i++)
-        {
-            var planes = prismPlanes(tris[i]);
-            if (planes) { pieces.push(planes); }
-        }
-        return pieces;
+        return best;
     }
 
     function insidePlanes(x, y, z, planes)
     {
-        for (var p = 0; p < planes.length; p++)
+        for (var i = 0; i < planes.length; i++)
         {
-            var nm = planes[p].n;
-            if (nm[0] * x + nm[1] * y + nm[2] * z > planes[p].d)
-            {
-                return false;
-            }
+            var p = planes[i], n = p.n;
+            if (n[0] * x + n[1] * y + n[2] * z > p.d) { return false; }
         }
         return true;
     }
 
-    /* 多块选区取并集：任意一块三角形棱柱命中即算选中 */
     function insideRegions(x, y, z, regions)
     {
         for (var r = 0; r < regions.length; r++)
@@ -500,7 +428,7 @@
         return false;
     }
 
-    function bboxOf(pos)
+    function bboxOfPositions(pos)
     {
         var min = [Infinity, Infinity, Infinity];
         var max = [-Infinity, -Infinity, -Infinity];
@@ -513,90 +441,61 @@
                 if (v > max[k]) { max[k] = v; }
             }
         }
-        if (!isFinite(min[0]))
-        {
-            return { min: [0, 0, 0], max: [0, 0, 0] };
-        }
+        if (!isFinite(min[0])) { return { min: [0, 0, 0], max: [0, 0, 0] }; }
         return { min: min, max: max };
     }
 
-    /* 网格按棱柱选区拆分：按三角形「质心」整体判定归属，不做几何切割。
-     *
-     * 与逐平面裁剪 + 三角化的做法不同，这里原始三角形原样复制到 seg 或 rem 一侧：
-     *   - 顶点数恒等于 面数 × 3，拓扑完全不变，不会产生新的交点顶点；
-     *   - 代价是选区边界以三角形为粒度（边界处整片三角形归入某一侧）。
-     *
-     * regions 是一组框选块，每块含若干凸三角棱柱；质心命中任意一块即入选。
-     * 凹多边形已被拆成多块，因此不再受半平面交只能表示凸集的限制。 */
-    function splitMesh(layer, regions)
+    /* 网格按棱柱选区拆分：按三角形质心整体判定，输出展开后的 seg/rem。 */
+    function splitMeshByRegions(layer, regions)
     {
-        var d = layer.data;
+        var d = layer && (layer.data || layer) || {};
         var pos = d.uniqVerts || d.positions;
-        var triIdx = d.remap || null;
+        var idx = d.remap || null;
         var tri = d.count || Math.floor(pos.length / 9);
-        var segOut = [];
-        var remOut = [];
-
+        var seg = [], rem = [];
         for (var t = 0; t < tri; t++)
         {
             var t3 = t * 3;
-            var o0 = (triIdx ? triIdx[t3] : t3) * 3;
-            var o1 = (triIdx ? triIdx[t3 + 1] : t3 + 1) * 3;
-            var o2 = (triIdx ? triIdx[t3 + 2] : t3 + 2) * 3;
-
-            // 质心
+            var o0 = (idx ? idx[t3] : t3) * 3;
+            var o1 = (idx ? idx[t3 + 1] : t3 + 1) * 3;
+            var o2 = (idx ? idx[t3 + 2] : t3 + 2) * 3;
             var cx = (pos[o0] + pos[o1] + pos[o2]) / 3;
             var cy = (pos[o0 + 1] + pos[o1 + 1] + pos[o2 + 1]) / 3;
             var cz = (pos[o0 + 2] + pos[o1 + 2] + pos[o2 + 2]) / 3;
-
-            var inside = insideRegions(cx, cy, cz, regions);
-
-            var dst = inside ? segOut : remOut;
-            dst.push(pos[o0], pos[o0 + 1], pos[o0 + 2],
-                     pos[o1], pos[o1 + 1], pos[o1 + 2],
-                     pos[o2], pos[o2 + 1], pos[o2 + 2]);
+            var out = insideRegions(cx, cy, cz, regions) ? seg : rem;
+            out.push(pos[o0], pos[o0 + 1], pos[o0 + 2],
+                pos[o1], pos[o1 + 1], pos[o1 + 2],
+                pos[o2], pos[o2 + 1], pos[o2 + 2]);
         }
-
+        var format = d.format || 'MESH';
+        var segP = new Float32Array(seg), remP = new Float32Array(rem);
         return {
-            seg: {
-                kind: 'mesh',
-                positions: new Float32Array(segOut),
-                count: segOut.length / 9,
-                format: layer.data.format || 'MESH'
-            },
-            rem: {
-                kind: 'mesh',
-                positions: new Float32Array(remOut),
-                count: remOut.length / 9,
-                format: layer.data.format || 'MESH'
-            }
+            seg: { kind: 'mesh', positions: segP, count: segP.length / 9, format: format,
+                bbox: bboxOfPositions(segP) },
+            rem: { kind: 'mesh', positions: remP, count: remP.length / 9, format: format,
+                bbox: bboxOfPositions(remP) }
         };
     }
 
-    function subPoints(d, idx)
+    function subPointsData(d, indices)
     {
-        var n = idx.length;
-        var out = {
-            kind: 'points',
-            count: n,
-            format: d.format || 'POINTS'
-        };
+        var n = indices.length;
+        var out = { kind: 'points', count: n, format: d.format || 'POINTS' };
         var p = new Float32Array(n * 3);
         for (var i = 0; i < n; i++)
         {
-            var s = idx[i] * 3;
+            var s = indices[i] * 3;
             p[i * 3] = d.positions[s];
             p[i * 3 + 1] = d.positions[s + 1];
             p[i * 3 + 2] = d.positions[s + 2];
         }
         out.positions = p;
-
         if (d.normals)
         {
             var nm = new Float32Array(n * 3);
             for (var j = 0; j < n; j++)
             {
-                var q = idx[j] * 3;
+                var q = indices[j] * 3;
                 nm[j * 3] = d.normals[q];
                 nm[j * 3 + 1] = d.normals[q + 1];
                 nm[j * 3 + 2] = d.normals[q + 2];
@@ -606,1651 +505,72 @@
         if (d.tags)
         {
             var tg = new Float32Array(n);
-            for (var k = 0; k < n; k++)
-            {
-                tg[k] = d.tags[idx[k]];
-            }
+            for (var k = 0; k < n; k++) { tg[k] = d.tags[indices[k]]; }
             out.tags = tg;
         }
-        if (d.scalars && d.scalars.length)
+        if (d.colors)
+        {
+            var col = new Float32Array(n * 3);
+            for (var c = 0; c < n; c++)
+            {
+                var ci = indices[c] * 3;
+                col[c * 3] = d.colors[ci];
+                col[c * 3 + 1] = d.colors[ci + 1];
+                col[c * 3 + 2] = d.colors[ci + 2];
+            }
+            out.colors = col;
+        }
+        if (d.scalars)
         {
             out.scalars = [];
             for (var si = 0; si < d.scalars.length; si++)
             {
-                var src = d.scalars[si];
-                var vals = new Float32Array(n);
+                var src = d.scalars[si], vals = new Float32Array(n);
+                var mn = Infinity, mx = -Infinity;
                 for (var m = 0; m < n; m++)
                 {
-                    vals[m] = src.values[idx[m]];
-                }
-                var mn = Infinity;
-                var mx = -Infinity;
-                for (var m2 = 0; m2 < n; m2++)
-                {
-                    if (vals[m2] < mn) { mn = vals[m2]; }
-                    if (vals[m2] > mx) { mx = vals[m2]; }
+                    var v = src.values ? src.values[indices[m]] : 0;
+                    vals[m] = v;
+                    if (v < mn) { mn = v; }
+                    if (v > mx) { mx = v; }
                 }
                 if (!isFinite(mn)) { mn = 0; }
                 if (!isFinite(mx)) { mx = mn + 1; }
                 out.scalars.push({ name: src.name, values: vals, min: mn, max: mx });
             }
         }
-        out.bbox = bboxOf(out.positions);
+        out.bbox = bboxOfPositions(p);
         return out;
     }
 
-    /* 按多块棱柱选区分类点（与网格共用同一套判定，避免屏幕投影误差） */
     function splitPointsByRegions(layer, regions)
     {
-        var d = layer.data;
+        var d = layer && (layer.data || layer) || {};
         var pos = d.positions;
         var n = d.count || Math.floor(pos.length / 3);
-        var segIdx = [];
-        var remIdx = [];
-
+        var segIdx = [], remIdx = [];
         for (var i = 0; i < n; i++)
         {
-            var x = pos[i * 3];
-            var y = pos[i * 3 + 1];
-            var z = pos[i * 3 + 2];
+            var x = pos[i * 3], y = pos[i * 3 + 1], z = pos[i * 3 + 2];
             (insideRegions(x, y, z, regions) ? segIdx : remIdx).push(i);
         }
-
-        return { seg: subPoints(d, segIdx), rem: subPoints(d, remIdx) };
+        return { seg: subPointsData(d, segIdx), rem: subPointsData(d, remIdx) };
     }
 
-    /* ---------------- 预览 ---------------- */
-
-    function computePreview()
-    {
-        if (pendingAppend)
-        {
-            doAppend();
-            return;
-        }
-
-        var a = app();
-        var layer = a.getSelected();
-        if (!layer)
-        {
-            say('请先选中要编辑的图层');
-            return;
-        }
-
-        var sel = selPoints();
-        if (!sel)
-        {
-            say('选区太小或未完成');
-            return;
-        }
-
-        var pieces = selectionPieces(sel);
-        if (!pieces.length)
-        {
-            say('选区太小或未完成');
-            return;
-        }
-        var regions = [pieces];
-
-        var res;
-        if (layer.kind === 'mesh')
-        {
-            res = splitMesh(layer, regions);
-        }
-        else
-        {
-            res = splitPointsByRegions(layer, regions);
-        }
-
-        if (!res.seg.positions.length)
-        {
-            say('选区内没有数据，请重新框选');
-            a.renderer.setPreview(null);
-            a.markDirty();
-            preview = null;
-            syncButtons();
-            return;
-        }
-
-        preview = { layer: layer, seg: res.seg, rem: res.rem, regions: regions };
-
-        // 点云：预览只用状态栏数字，不做 GPU 高亮（点云预览与属性状态易冲突）
-        refreshPreviewVisual();
-
-        // 选区已确定：框不再需要（高亮已经表达了范围），清掉屏幕空间的矩形/多边形
-        clearShape();
-        // 解锁相机，允许转动查看高亮
-        setOverlayInteractive(false);
-        syncButtons();
-
-        var segCount = res.seg.positions.length / 3;
-        var remCount = res.rem.positions.length / 3;
-        say('预览：选区 ' + (res.seg.kind === 'mesh'
-            ? (segCount / 3).toFixed(0) + ' 面'
-            : segCount + ' 点') +
-            '，剩余 ' + (res.seg.kind === 'mesh'
-                ? (remCount / 3).toFixed(0) + ' 面'
-                : remCount + ' 点') +
-            ' — 点「应用拆分」生成图层');
-    }
-
-    /* ---------------- 追加选区 / 撤销 ---------------- */
-
-    /* 两个 mesh 顶点数组拼接（seg 累积用） */
-    function concatMesh(a, b)
-    {
-        var n1 = a.positions.length;
-        var n2 = b.positions.length;
-        var out = new Float32Array(n1 + n2);
-        out.set(a.positions, 0);
-        out.set(b.positions, n1);
-        return {
-            kind: 'mesh',
-            positions: out,
-            count: (n1 + n2) / 9,
-            format: a.format || b.format || 'MESH'
-        };
-    }
-
-    /* 拓扑级合并：把多个同类 data 合成一个 data 对象。
-     * mesh 走 soup 路线：直接拼角点表，不保留各自的 uniqVerts/remap，
-     * 由 createLayer 的 analyzeMesh 统一焊接、重建全局索引（避免索引偏移错误）。
-     * points 按点序拼属性；scalars 同名同长度才合并。
-     * 返回 null 表示类型不一致或数据不完整。 */
-    function mergeData(list)
-    {
-        if (!list || list.length < 2) { return null; }
-        var kind = list[0].kind;
-        if (kind !== 'mesh' && kind !== 'points') { return null; }
-        for (var i = 1; i < list.length; i++)
-        {
-            if (list[i].kind !== kind) { return null; }
-        }
-
-        /* mesh 合并的关键：**不能跨层焊接**。
-         * 若把各层 soup 拼起来后交给 createLayer 的 analyzeMesh，
-         * 空间上重合/接近的顶点（两个物体贴合处）会被焊成一个 → 边界消失、粘连。
-         *
-         * 做法：每层取自己的 {顶点表, 面索引}，顶点表按偏移拼接成全局 uniqVerts，
-         * 面索引加偏移拼成 remap；直接产出这两个字段，createLayer 便跳过 analyzeMesh。
-         * 各层内部原有的焊接保留，层与层之间绝不合并顶点。 */
-        function tableOf(d)
-        {
-            if (d.uniqVerts && d.remap)
-            {
-                return { verts: d.uniqVerts, idx: d.remap };
-            }
-            if (d.indexed && d.indices && d.positions)
-            {
-                return { verts: d.positions, idx: d.indices };
-            }
-            /* 纯 soup：顶点表就是角点表，索引为恒等（不焊接） */
-            var n = Math.floor(d.positions.length / 3);
-            var eidx = new Uint32Array(n);
-            for (var e = 0; e < n; e++) { eidx[e] = e; }
-            return { verts: d.positions, idx: eidx };
-        }
-
-        var out = {
-            kind: kind,
-            format: kind === 'mesh' ? 'MESH' : 'POINTS',
-            merged: true
-        };
-
-        if (kind === 'mesh')
-        {
-            var tables = [];
-            var uvFloats = 0, idxCount = 0;
-            for (var p = 0; p < list.length; p++)
-            {
-                var d = list[p];
-                if (!d || !d.positions) { return null; }
-                var tb = tableOf(d);
-                tables.push(tb);
-                uvFloats += tb.verts.length;
-                idxCount += tb.idx.length;
-            }
-            var uv = new Float32Array(uvFloats);
-            var rm = new Uint32Array(idxCount);
-            var uoff = 0, ioff = 0, vbase = 0;
-            for (var q = 0; q < tables.length; q++)
-            {
-                uv.set(tables[q].verts, uoff);
-                var tq = tables[q].idx;
-                for (var ri = 0; ri < tq.length; ri++) { rm[ioff + ri] = tq[ri] + vbase; }
-                uoff += tables[q].verts.length;
-                ioff += tq.length;
-                vbase += tables[q].verts.length / 3;
-            }
-            out.uniqVerts = uv;
-            out.remap = rm;
-            out.vertCount = Math.floor(uv.length / 3);
-            out.count = Math.floor(rm.length / 3);
-            /* 不设 indexed/indices：uploadLayer 回退会用 buildIndexed(positions, false)
-             * 得到恒等索引配 soup，渲染与导出各自用自己的配套表，互不干扰。 */
-
-            /* positions 保留为 soup（STL 导出按 soup 读 positions） */
-            var pos2 = new Float32Array(rm.length * 3);
-            for (var pi = 0; pi < rm.length; pi++)
-            {
-                var s = rm[pi] * 3, t = pi * 3;
-                pos2[t] = uv[s]; pos2[t + 1] = uv[s + 1]; pos2[t + 2] = uv[s + 2];
-            }
-            out.positions = pos2;
-        }
-        else
-        {
-            var ptFloats = 0;
-            for (var pp = 0; pp < list.length; pp++)
-            {
-                if (!list[pp] || !list[pp].positions) { return null; }
-                ptFloats += list[pp].positions.length;
-            }
-            var posP = new Float32Array(ptFloats);
-            var poff = 0;
-            for (var pq = 0; pq < list.length; pq++)
-            {
-                posP.set(list[pq].positions, poff);
-                poff += list[pq].positions.length;
-            }
-            out.positions = posP;
-            out.count = Math.floor(posP.length / 3);
-        }
-
-        /* 按点序拼接的属性数组（长度必须与 positions/3 对应的顶点数一致时才拼） */
-        function concatAttr(name, stride)
-        {
-            var srcs = [];
-            var need = 0;
-            for (var a = 0; a < list.length; a++)
-            {
-                var arr = list[a][name];
-                if (!arr) { return; }
-                srcs.push(arr);
-                need += arr.length;
-            }
-            var tgt = new Float32Array(need);
-            var o = 0;
-            for (var b = 0; b < srcs.length; b++) { tgt.set(srcs[b], o); o += srcs[b].length; }
-            out[name] = tgt;
-        }
-        /* mesh 的属性数组按各层自己的顶点表组织，而合并后的 positions 是 soup
-         * （角点表），长度口径不同——强行拼会越界。丢弃这些属性，由渲染层用默认值；
-         * 几何拓扑本身完整，配准/导出不受影响。点云按点序组织，可安全拼接。 */
-        if (kind === 'points')
-        {
-            concatAttr('normals', 3);
-            concatAttr('colors', 3);
-        }
-
-        /* tags：按点序（长度 = 顶点数），仅点云 */
-        var tagsOk = kind === 'points' && list.every(function (d)
-            { return !!d.tags && d.tags.length === d.count; });
-        if (tagsOk)
-        {
-            var tg = new (list[0].tags.constructor)(list.reduce(function (s, d) { return s + d.tags.length; }, 0));
-            var to = 0;
-            for (var t = 0; t < list.length; t++) { tg.set(list[t].tags, to); to += list[t].tags.length; }
-            out.tags = tg;
-        }
-
-        /* scalars：仅当所有层都含同名标量才合并 */
-        var firstSc = kind === 'points' ? list[0].scalars : null;
-        if (firstSc && firstSc.length)
-        {
-            var okSc = true;
-            for (var s0 = 1; s0 < list.length; s0++)
-            {
-                var ss = list[s0].scalars;
-                if (!ss || ss.length !== firstSc.length) { okSc = false; break; }
-                for (var si = 0; si < firstSc.length; si++)
-                {
-                    if (!ss[si] || ss[si].name !== firstSc[si].name) { okSc = false; break; }
-                }
-                if (!okSc) { break; }
-            }
-            if (okSc)
-            {
-                out.scalars = firstSc.map(function (sc, si)
-                {
-                    var vals = [];
-                    var mn = Infinity, mx = -Infinity;
-                    for (var k = 0; k < list.length; k++)
-                    {
-                        var v = list[k].scalars[si].values;
-                        for (var vi = 0; vi < v.length; vi++)
-                        {
-                            vals.push(v[vi]);
-                            if (v[vi] < mn) { mn = v[vi]; }
-                            if (v[vi] > mx) { mx = v[vi]; }
-                        }
-                    }
-                    return { name: sc.name, values: vals, min: mn, max: mx };
-                });
-            }
-        }
-
-        /* bbox 合并 */
-        var bb = list[0].bbox;
-        if (bb && bb.min && bb.max)
-        {
-            out.bbox = { min: bb.min.slice(), max: bb.max.slice() };
-            for (var bi = 1; bi < list.length; bi++)
-            {
-                var b2 = list[bi].bbox;
-                if (!b2) { continue; }
-                for (var c = 0; c < 3; c++)
-                {
-                    if (b2.min[c] < out.bbox.min[c]) { out.bbox.min[c] = b2.min[c]; }
-                    if (b2.max[c] > out.bbox.max[c]) { out.bbox.max[c] = b2.max[c]; }
-                }
-            }
-        }
-        return out;
-    }
-
-    function hasPreview()
-    {
-        return !!(preview && preview.seg && preview.seg.positions.length);
-    }
-
-    /* 预览高亮的显示开关（编辑栏上的「预览」按钮） */
-    var previewVisible = true;
-
-    /* 所有预览高亮的刷新都走这里，保证「隐藏」状态下不会被其它操作意外点亮 */
-    function refreshPreviewVisual()
-    {
-        var a = app();
-        if (!a || !a.renderer)
-        {
-            return;
-        }
-        if (previewVisible && preview && preview.seg &&
-            preview.seg.positions && preview.seg.positions.length)
-        {
-            var L = preview.layer || {};
-            a.renderer.setPreview({
-                kind: preview.seg.kind,
-                positions: preview.seg.positions,
-                seg: preview.seg,
-                rem: preview.rem,
-                layerId: L.id,
-                color: L.colorRgb,
-                backColor: L.backColorRgb,
-                shade: L.shadeMode
-            });
-        }
-        else
-        {
-            a.renderer.setPreview(null);
-        }
-        a.markDirty();
-    }
-
-    function togglePreview()
-    {
-        previewVisible = !previewVisible;
-        refreshPreviewVisual();
-        syncButtons();
-        say(previewVisible ? '预览：显示' : '预览：已隐藏');
-    }
-
-    function selectionCount()
-    {
-        return preview && preview.regions ? preview.regions.length : 0;
-    }
-
-    /* 「继续裁剪」：进入等待第二次框选的状态（不动当前选区） */
-    function beginAppend()
-    {
-        if (!preview)
-        {
-            say('请先框选一块，再点「继续裁剪」');
-            return;
-        }
-        if (preview.layer.kind !== 'mesh')
-        {
-            say('点云暂不支持追加选区，请应用后重新框选');
-            return;
-        }
-
-        pendingAppend = true;
-        clearShape();
-        setOverlayInteractive(true);     // 追加时重新锁相机等第二次框选
-        syncButtons();
-        say('追加选区：再框一块，会并入当前选区（重叠部分不重复计入）');
-    }
-
-    /* 真正追加：只对「剩余部分」再裁，天然不会重复 */
-    function doAppend()
-    {
-        var sel = selPoints();
-        if (!sel)
-        {
-            say('选区太小或未完成');
-            pendingAppend = false;
-            syncButtons();
-            return;
-        }
-
-        var pieces = selectionPieces(sel);
-        if (!pieces.length)
-        {
-            say('选区太小或未完成');
-            pendingAppend = false;
-            syncButtons();
-            return;
-        }
-
-        var pseudo = {
-            kind: 'mesh',
-            data: { positions: preview.rem.positions, format: preview.layer.data.format }
-        };
-        var r = splitMesh(pseudo, [pieces]);
-
-        pendingAppend = false;
-
-        if (!r.seg.positions.length)
-        {
-            say('追加区域内没有数据，选区保持 ' + selectionCount() + ' 块');
-            syncButtons();
-            return;
-        }
-
-        preview.seg = concatMesh(preview.seg, r.seg);
-        preview.rem = r.rem;
-        preview.regions.push(pieces);
-
-        refreshPreviewVisual();
-        clearShape();
-        setOverlayInteractive(false);
-        syncButtons();
-        say('已追加：选区 ' + (preview.seg.positions.length / 9).toFixed(0) +
-            ' 面（' + preview.regions.length + ' 块）');
-    }
-
-    /* 撤销一步：弹出最后一块选区，从原始数据重放剩下的 */
-    function undoSelection()
-    {
-        if (!preview || !preview.regions || !preview.regions.length)
-        {
-            return;
-        }
-
-        preview.regions.pop();
-        pendingAppend = false;
-
-        var layer = preview.layer;
-        var seg = null;
-        var srcD = layer.data;
-        var rem = {
-            positions: srcD.uniqVerts || srcD.positions,
-            remap: srcD.remap || null,
-            count: srcD.count,
-            vertCount: srcD.vertCount,
-            format: srcD.format
-        };
-
-        for (var i = 0; i < preview.regions.length; i++)
-        {
-            var r = splitMesh({
-                kind: 'mesh',
-                data: { positions: rem.positions, format: layer.data.format }
-            }, [preview.regions[i]]);
-            seg = seg ? concatMesh(seg, r.seg) : r.seg;
-            rem = r.rem;
-        }
-
-        var a = app();
-        if (!seg)
-        {
-            preview = null;
-            a.renderer.setPreview(null);
-            a.markDirty();
-            syncButtons();
-            say('已撤销到空选区');
-            return;
-        }
-
-        preview.seg = seg;
-        preview.rem = rem;
-        refreshPreviewVisual();
-        syncButtons();
-        say('已撤销一步，剩 ' + preview.regions.length + ' 块 · ' +
-            (seg.positions.length / 9).toFixed(0) + ' 面');
-    }
-
-    /* ---------------- 应用 ---------------- */
-
-    function applySplit()
-    {
-        var tSplit = global.MV.ui.nowMs();
-        if (!preview)
-        {
-            say('还没有可应用的预览');
-            return;
-        }
-
-        var a = app();
-        var src = preview.layer;
-        var seg = preview.seg;
-        var rem = preview.rem;
-
-        if (!seg.positions.length || !rem.positions.length)
-        {
-            say('拆分结果为空，请调整选区');
-            return;
-        }
-
-        seg.bbox = bboxOf(seg.positions);
-        rem.bbox = bboxOf(rem.positions);
-
-        var key = src.name + '|' + Date.now();
-        var lSeg = a.createLayer(src.name + '_segmented', src.slot, seg, key + '|seg');
-        var lRem = a.createLayer(src.name + '_remaining', src.slot, rem, key + '|rem');
-        lSeg.parentId = src.id;      // 结果挂到源图层的下一级
-        lRem.parentId = src.id;
-
-        a.renderer.uploadLayer(lSeg);
-        a.renderer.uploadLayer(lRem);
-        a.layers.push(lSeg);
-        a.layers.push(lRem);
-
-        src.visible = false;
-
-        // 源图层已隐藏且不再参与渲染：释放其显存（data 仍在内存，重新勾选会自动重建）
-        if (hooks.releaseGpu) { hooks.releaseGpu(src); }
-
-        a.selectedId = lSeg.id;
-        a.renderer.setPreview(null);
-        preview = null;
-        pendingAppend = false;
-        setOverlayInteractive(false);
-
-        hooks.refreshTree();
-        hooks.refreshProps();
-        a.markDirty();
-        setMode(null);
-        say('已拆分：' + lSeg.name + ' / ' + lRem.name + '（原图层已隐藏）');
-
-        var totalV = seg.positions.length + rem.positions.length;
-        var keepPct = totalV > 0 ? Math.round(seg.positions.length * 100 / totalV) : 0;
-        global.MV.ui.logTiming('裁剪拆分', global.MV.ui.nowMs() - tSplit, '保留 ' + keepPct + '%');
-    }
-
-    /* ---------------- 事件 ---------------- */
-
-    function bindEvents()
-    {
-        overlay.addEventListener('pointerdown', function (ev)
-        {
-            if (!mode)
-            {
-                return;
-            }
-            ev.preventDefault();
-            var p = toCanvasCSS(ev);
-
-            if (mode === 'rect')
-            {
-                dragging = true;
-                startPt = p;
-                rect = { x0: p.x, y0: p.y, x1: p.x, y1: p.y };
-                redrawShape();
-            }
-            else
-            {
-                poly.push(p);
-                redrawShape();
-            }
-        });
-
-        overlay.addEventListener('pointermove', function (ev)
-        {
-            if (mode !== 'rect' || !dragging || !rect)
-            {
-                return;
-            }
-            var p = toCanvasCSS(ev);
-            rect.x1 = p.x;
-            rect.y1 = p.y;
-            redrawShape();
-        });
-
-        overlay.addEventListener('pointerup', function (ev)
-        {
-            if (mode !== 'rect' || !dragging)
-            {
-                return;
-            }
-            dragging = false;
-            if (Math.abs(rect.x1 - rect.x0) > 3 && Math.abs(rect.y1 - rect.y0) > 3)
-            {
-                computePreview();
-            }
-            else
-            {
-                rect = null;
-                redrawShape();
-                say('框选太小，请重新拖动');
-            }
-        });
-
-        overlay.addEventListener('dblclick', function (ev)
-        {
-            if (mode !== 'poly')
-            {
-                return;
-            }
-            ev.preventDefault();
-            // 双击会产生两次 pointerdown，去掉重复点
-            if (poly.length >= 2)
-            {
-                var a = poly[poly.length - 1];
-                var b = poly[poly.length - 2];
-                if (Math.abs(a.x - b.x) < 3 && Math.abs(a.y - b.y) < 3)
-                {
-                    poly.pop();
-                }
-            }
-            if (poly.length >= 3)
-            {
-                computePreview();
-            }
-            else
-            {
-                say('多边形至少需要 3 个点');
-            }
-        });
-    }
-
-    /* ---------------- 导出 ---------------- */
-
-    /* 自测 / 演示：?demo=seg 自动框选模型左侧一块（&segapply=1 直接应用拆分） */
-    function demoIfRequested()
-    {
-        var cfg = global.MV.config || {};
-        if (cfg.demo !== 'seg')
-        {
-            return;
-        }
-
-        var tries = 0;
-        function tick()
-        {
-            var a = app();
-            var target = null;
-            if (a)
-            {
-                for (var i = 0; i < a.layers.length; i++)
-                {
-                    if ((a.layers[i].kind === 'mesh' || a.layers[i].kind === 'points') &&
-                        a.layers[i].visible)
-                    {
-                        target = a.layers[i];
-                        break;
-                    }
-                }
-            }
-            var v0 = a && a.views[0];
-            if (!target || !v0 || !v0.rect || !(v0.rect.w > 0) || tries++ > 60)
-            {
-                // 用 setTimeout 而非 rAF：无头浏览器里 rAF 可能不再推进，导致 demo 永不执行
-                return global.setTimeout(tick, 16);
-            }
-
-            a.selectedId = target.id;
-            hooks.refreshTree();
-            hooks.refreshProps();
-
-            setMode('rect');
-
-            var cv = hooks.canvas ? hooks.canvas() : null;
-            var w = (cv && cv.clientWidth) || 800;
-            var h = (cv && cv.clientHeight) || 600;
-            rect = { x0: w * 0.44, y0: h * 0.36, x1: w * 0.66, y1: h * 0.70 };
-            redrawShape();
-            computePreview();
-
-            // 无头浏览器里 rAF 可能不再推进，这里主动画一帧
-            try
-            {
-                a.renderFrame();
-            }
-            catch (e)
-            {
-                /* ignore */
-            }
-
-
-            if (cfg.segapply)
-            {
-                applySplit();
-            }
-        }
-        global.requestAnimationFrame(tick);
-    }
-
-    /* 交互接线交给 app：这里只暴露纯逻辑入口 */
-    function currentMode()
-    {
-        return mode;
-    }
-
-    function toggleMode(m)
-    {
-        setMode(mode === m ? null : m);
-    }
-
-    function cancelEdit()
-    {
-        setMode(null);
-        say('已取消编辑');
-    }
-
-    function onKey(ev)
-    {
-        // 空格 = 继续选中：保留当前高亮，再框一块追加进去（与「继续裁剪」按钮一致）
-        // 裁剪模式下**一律**吃掉默认行为：否则空格会触发焦点所在按钮的 click
-        if ((ev.key === ' ' || ev.code === 'Space') && mode)
-        {
-            ev.preventDefault();
-            if (preview)
-            {
-                beginAppend();
-            }
-            return true;
-        }
-
-        if (ev.key === 'Escape' && mode)
-        {
-            setMode(null);
-            return true;
-        }
-        if (ev.key === 'Enter' && mode === 'poly' && poly.length >= 3)
-        {
-            computePreview();
-            return true;
-        }
-        return false;
-    }
-
-    /* ==================== 拾取与测量（原 pick.js）（App 方法，由 app.js 启动时安装） ==================== */
-    /* 拾取相关的 App 方法，分三组安装。
-     *
-     * 「安装」这一步是必要的：algo.js 在 app.js 之前加载，那时
-     * global.MV.App 还不存在，无法在模块顶层直接挂原型方法。
-     * 原来 13 个方法 + 4 个辅助函数全塞在一个 799 行的函数里，
-     * LSP 跳不过去、git blame 一改就牵动整块，所以按职责拆开。
-     * 辅助函数（rayTriangle / rayAabb / ensurePickGrid / pickCandidates）
-     * 不依赖 App，已提到模块作用域。 */
-
-/* pos 为顶点表，o0/o1/o2 是三个顶点在表中的 float 偏移（由面索引换算）。 */
-function rayTriangle(ox, oy, oz, dx, dy, dz, pos, o0, o1, o2)
-{
-    var ax = pos[o0];
-    var ay = pos[o0 + 1];
-    var az = pos[o0 + 2];
-    var e1x = pos[o1] - ax;
-    var e1y = pos[o1 + 1] - ay;
-    var e1z = pos[o1 + 2] - az;
-    var e2x = pos[o2] - ax;
-    var e2y = pos[o2 + 1] - ay;
-    var e2z = pos[o2 + 2] - az;
-
-    var px = dy * e2z - dz * e2y;
-    var py = dz * e2x - dx * e2z;
-    var pz = dx * e2y - dy * e2x;
-
-    var det = e1x * px + e1y * py + e1z * pz;
-    if (det > -1e-12 && det < 1e-12)
-    {
-        return -1;
-    }
-    var inv = 1 / det;
-
-    var tx = ox - ax;
-    var ty = oy - ay;
-    var tz = oz - az;
-    var u = (tx * px + ty * py + tz * pz) * inv;
-    if (u < 0 || u > 1)
-    {
-        return -1;
-    }
-
-    var qx = ty * e1z - tz * e1y;
-    var qy = tz * e1x - tx * e1z;
-    var qz = tx * e1y - ty * e1x;
-    var v = (dx * qx + dy * qy + dz * qz) * inv;
-    if (v < 0 || u + v > 1)
-    {
-        return -1;
-    }
-
-    var t = (e2x * qx + e2y * qy + e2z * qz) * inv;
-    return t > 1e-6 ? t : -1;
-}
-
-function rayAabb(ox, oy, oz, dx, dy, dz, mnx, mny, mnz, mxx, mxy, mxz)
-{
-    var t0 = 0;
-    var t1 = Infinity;
-
-    function slab(o, d, lo, hi)
-    {
-        if (Math.abs(d) < 1e-12)
-        {
-            return o >= lo && o <= hi;
-        }
-        var a = (lo - o) / d;
-        var b = (hi - o) / d;
-        if (a > b) { var tmp = a; a = b; b = tmp; }
-        if (a > t0) { t0 = a; }
-        if (b < t1) { t1 = b; }
-        return t1 >= t0;
-    }
-
-    return slab(ox, dx, mnx, mxx) && slab(oy, dy, mny, mxy) && slab(oz, dz, mnz, mxz);
-}
-
-var PICK_GRID_N = 8;
-
-var PICK_GRID_MIN_TRIS = 4000;      // 少于这个数直接全量，构建不划算
-
-function ensurePickGrid(layer, tri)
-{
-    if (layer._pickGrid && layer._pickGrid.tri === tri)
-    {
-        return layer._pickGrid;
-    }
-    /* Worker 已在后台建好：直接取用，零重算 */
-    if (layer._pickGridPending && layer._pickGridPending.tri === tri)
-    {
-        layer._pickGrid = layer._pickGridPending;
-        layer._pickGridPending = null;
-        return layer._pickGrid;
-    }
-
-    var d = layer.data;
-    var pos = d.uniqVerts || d.positions;
-    var triIdx = d.remap || null;
-    var mnx = Infinity, mny = Infinity, mnz = Infinity;
-    var mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
-    var i;
-    for (i = 0; i < pos.length; i += 3)
-    {
-        var x = pos[i], y = pos[i + 1], z = pos[i + 2];
-        if (x < mnx) { mnx = x; } if (x > mxx) { mxx = x; }
-        if (y < mny) { mny = y; } if (y > mxy) { mxy = y; }
-        if (z < mnz) { mnz = z; } if (z > mxz) { mxz = z; }
-    }
-
-    var N = PICK_GRID_N;
-    var sx = ((mxx - mnx) / N) || 1;
-    var sy = ((mxy - mny) / N) || 1;
-    var sz = ((mxz - mnz) / N) || 1;
-    var cells = new Array(N * N * N);
-
-    for (var t = 0; t < tri; t++)
-    {
-        var t3 = t * 3;
-        var o0 = (triIdx ? triIdx[t3] : t3) * 3;
-        var o1 = (triIdx ? triIdx[t3 + 1] : t3 + 1) * 3;
-        var o2 = (triIdx ? triIdx[t3 + 2] : t3 + 2) * 3;
-        var tx0 = Math.min(pos[o0], pos[o1], pos[o2]);
-        var tx1 = Math.max(pos[o0], pos[o1], pos[o2]);
-        var ty0 = Math.min(pos[o0 + 1], pos[o1 + 1], pos[o2 + 1]);
-        var ty1 = Math.max(pos[o0 + 1], pos[o1 + 1], pos[o2 + 1]);
-        var tz0 = Math.min(pos[o0 + 2], pos[o1 + 2], pos[o2 + 2]);
-        var tz1 = Math.max(pos[o0 + 2], pos[o1 + 2], pos[o2 + 2]);
-
-        var i0 = Math.min(N - 1, Math.max(0, Math.floor((tx0 - mnx) / sx)));
-        var i1 = Math.min(N - 1, Math.max(0, Math.floor((tx1 - mnx) / sx)));
-        var j0 = Math.min(N - 1, Math.max(0, Math.floor((ty0 - mny) / sy)));
-        var j1 = Math.min(N - 1, Math.max(0, Math.floor((ty1 - mny) / sy)));
-        var k0 = Math.min(N - 1, Math.max(0, Math.floor((tz0 - mnz) / sz)));
-        var k1 = Math.min(N - 1, Math.max(0, Math.floor((tz1 - mnz) / sz)));
-
-        for (var ci = i0; ci <= i1; ci++)
-        {
-            for (var cj = j0; cj <= j1; cj++)
-            {
-                for (var ck = k0; ck <= k1; ck++)
-                {
-                    var key = (ci * N + cj) * N + ck;
-                    if (!cells[key]) { cells[key] = []; }
-                    cells[key].push(t);
-                }
-            }
-        }
-    }
-
-    layer._pickGrid = {
-        tri: tri, N: N,
-        mnx: mnx, mny: mny, mnz: mnz,
-        sx: sx, sy: sy, sz: sz,
-        cells: cells
+    global.MV.algoCore = {
+        rayTriangle: rayTriangle,
+        rayAabb: rayAabb,
+        rayAabbRange: rayAabbRange,
+        buildPickGrid: buildPickGrid,
+        buildPointGrid: buildPointGrid,
+        pickMesh: pickMesh,
+        pickPoints: pickPoints,
+        pickScene: pickScene,
+        insideRegions: insideRegions,
+        bboxOfPositions: bboxOfPositions,
+        splitMeshByRegions: splitMeshByRegions,
+        splitPointsByRegions: splitPointsByRegions
     };
-    return layer._pickGrid;
-}
-
-function pickCandidates(layer, eye, dir, tri)
-{
-    if (tri < PICK_GRID_MIN_TRIS)
-    {
-        return null;
-    }
-
-    var g = ensurePickGrid(layer, tri);
-    var N = g.N;
-    var out = [];
-    var seen = null;
-
-    for (var ci = 0; ci < N; ci++)
-    {
-        var x0 = g.mnx + ci * g.sx;
-        for (var cj = 0; cj < N; cj++)
-        {
-            var y0 = g.mny + cj * g.sy;
-            for (var ck = 0; ck < N; ck++)
-            {
-                var key = (ci * N + cj) * N + ck;
-                var list = g.cells[key];
-                if (!list)
-                {
-                    continue;
-                }
-                var z0 = g.mnz + ck * g.sz;
-                if (!rayAabb(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2],
-                        x0, y0, z0, x0 + g.sx, y0 + g.sy, z0 + g.sz))
-                {
-                    continue;
-                }
-                for (var q = 0; q < list.length; q++)
-                {
-                    out.push(list[q]);
-                }
-            }
-        }
-    }
-
-    // 块遍历顺序不保证深度优先，命中的三角形仍需逐个求交取最近（bestT 保证正确）
-    return out;
-}
-
-    /* 射线基础：屏幕坐标与相机互转 */
-    function installRayMethods()
-    {
-        var App = global.MV && global.MV.App;
-        if (!App) { return; }
-
-    App.prototype.worldToScreen = function (p, vi)
-    {
-        vi = vi || 0;
-        var v = this.views && this.views[vi];
-        if (!v || !v.camera) { return null; }
-
-        var cam = v.camera;
-        var rect = v.rect;
-        var dpr = this.dpr || 1;
-        var b = cam.basis();
-
-        var dx = p[0] - b.eye[0];
-        var dy = p[1] - b.eye[1];
-        var dz = p[2] - b.eye[2];
-
-        var zc = dx * b.forward[0] + dy * b.forward[1] + dz * b.forward[2];
-        if (zc <= 1e-9) { return null; }            // 在相机背后
-
-        var xc = dx * b.right[0] + dy * b.right[1] + dz * b.right[2];
-        var yc = dx * b.up[0] + dy * b.up[1] + dz * b.up[2];
-
-        var tanH = Math.tan(cam.fov * 0.5);
-        var aspect = rect.w / Math.max(rect.h, 1);
-
-        var px = ((xc / (zc * tanH * aspect)) + 1) / 2 * rect.w + rect.x;
-        var py = (1 - (yc / (zc * tanH))) / 2 * rect.h + rect.y;
-
-        /* 落在本视图矩形外就不返回 —— 双视图并排时，
-         * 一个点只应出现在真正看得到它的那一侧。 */
-        if (px < rect.x || px > rect.x + rect.w ||
-            py < rect.y || py > rect.y + rect.h)
-        {
-            return null;
-        }
-
-        return { x: px / dpr, y: py / dpr, depth: zc };
-    };
-
-    /* 宽松拾取图层：把每个可见图层的 bbox 8 角点投影到屏幕，
-     * 点击落在其包围矩形内就算命中；多个命中时取投影面积最小（最贴近点击处）的。
-     * 仅用于"点数据切换选中层"的兜底，不返回精确交点。 */
-    App.prototype.pickLayerLoose = function (clientX, clientY)
-    {
-        var vi = this.viewIndexAt ? this.viewIndexAt(clientX, clientY) : 0;
-        var best = null, bestArea = Infinity;
-        for (var i = 0; i < this.layers.length; i++)
-        {
-            var L = this.layers[i];
-            if (!L.visible || !L.gpu) { continue; }
-            var v = this.views && this.views[vi];
-            if (v && v.slots && !(this.settings && this.settings.singleView) &&
-                !v.slots[L.slot] && L.slot !== 'S') { continue; }
-            var bb = L.data && L.data.bbox;
-            if (!bb || !bb.min || !bb.max) { continue; }
-            var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-            var ok = false;
-            for (var c = 0; c < 8; c++)
-            {
-                var p = [
-                    (c & 1) ? bb.max[0] : bb.min[0],
-                    (c & 2) ? bb.max[1] : bb.min[1],
-                    (c & 4) ? bb.max[2] : bb.min[2]
-                ];
-                var s = this.worldToScreen(p, vi);
-                if (!s) { continue; }
-                ok = true;
-                if (s.x < minX) { minX = s.x; }
-                if (s.x > maxX) { maxX = s.x; }
-                if (s.y < minY) { minY = s.y; }
-                if (s.y > maxY) { maxY = s.y; }
-            }
-            if (!ok) { continue; }
-            /* 留一点容差，避免点在边缘时选不中 */
-            var pad = 4;
-            if (clientX < minX - pad || clientX > maxX + pad ||
-                clientY < minY - pad || clientY > maxY + pad) { continue; }
-            var area = (maxX - minX) * (maxY - minY);
-            if (area < bestArea) { bestArea = area; best = L; }
-        }
-        return best;
-    };
-
-    App.prototype.rayFromScreen = function (clientX, clientY)
-    {
-        var V = global.MV.math.Vec3;
-        var vi = this.viewIndexAt(clientX);
-        var v = this.views[vi];
-        var cam = v.camera;
-        var rect = v.rect;
-        var cr = this.canvas.getBoundingClientRect();
-        var dpr = this.dpr || 1;
-
-        var px = (clientX - cr.left) * dpr - rect.x;
-        var py = (clientY - cr.top) * dpr - rect.y;
-        var ndcX = px / Math.max(rect.w, 1) * 2 - 1;
-        var ndcY = 1 - py / Math.max(rect.h, 1) * 2;
-
-        // 用相机自身的基（自由旋转会带来滚转，不能再用世界 Z 求 right/up）
-        var b = cam.basis();
-        var tanH = Math.tan(cam.fov * 0.5);
-        var aspect = rect.w / Math.max(rect.h, 1);
-
-        return {
-            eye: b.eye,
-            vi: vi,
-            dir: V.normalize([
-                b.forward[0] + b.right[0] * ndcX * tanH * aspect + b.up[0] * ndcY * tanH,
-                b.forward[1] + b.right[1] * ndcX * tanH * aspect + b.up[1] * ndcY * tanH,
-                b.forward[2] + b.right[2] * ndcX * tanH * aspect + b.up[2] * ndcY * tanH
-            ])
-        };
-    };
-
-    }
-
-    /* 拾取查询：按层求交、十字判定、命中信息组装 */
-    function installPickQueryMethods()
-    {
-        var App = global.MV && global.MV.App;
-        if (!App) { return; }
-
-    App.prototype.rayPickLayer = function (clientX, clientY, layerId)
-    {
-        if (!this.layers || !this.layers.length) { return null; }
-
-        var V = global.MV.math.Vec3;
-        var ray = this.rayFromScreen(clientX, clientY);
-        var eye = ray.eye;
-        var dir = ray.dir;
-        var bestT = Infinity;
-        var hit = null;
-
-        /* 当前视图能作为「主图」显示的槽位。
-         * 渲染时左视图只画 A + S、右视图只画 B + S，
-         * 不属于本视图的图层根本不绘制 —— 对它求交等于打向看不见的东西，
-         * 拿到的 3D 点与用户视觉上的点击位置完全无关。 */
-        var viL = this.viewIndexAt(clientX);
-        var v = this.views && this.views[viL];
-
-        for (var li = 0; li < this.layers.length; li++)
-        {
-            var l = this.layers[li];
-
-            if (!l || l.id !== layerId) { continue; }
-            if (!l.visible || !l.gpu) { continue; }
-            // [2026-11-17 用户要求] 拾取严格限定本视图槽位（ghost 叠层仅视觉参照，不可选；S 槽除外）
-            if (v && v.slots && !(this.settings && this.settings.singleView) &&
-                !v.slots[l.slot] && l.slot !== 'S')
-            {
-                continue;
-            }
-
-            if (l.kind === 'mesh')
-            {
-                var ld = l.data;
-                var pos = ld.uniqVerts || ld.positions;
-                var triIdx = ld.remap || null;
-                var tri = l.gpu.triCount;
-                var cand = pickCandidates(l, eye, dir, tri);
-                var nCand = cand ? cand.length : tri;
-
-                for (var ci = 0; ci < nCand; ci++)
-                {
-                    var t = cand ? cand[ci] : ci;
-                    var t3 = t * 3;
-                    var o0 = (triIdx ? triIdx[t3] : t3) * 3;
-                    var o1 = (triIdx ? triIdx[t3 + 1] : t3 + 1) * 3;
-                    var o2 = (triIdx ? triIdx[t3 + 2] : t3 + 2) * 3;
-                    var tt = rayTriangle(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], pos, o0, o1, o2);
-
-                    if (tt > 0 && tt < bestT)
-                    {
-                        bestT = tt;
-                        var e1 = [pos[o1] - pos[o0], pos[o1 + 1] - pos[o0 + 1], pos[o1 + 2] - pos[o0 + 2]];
-                        var e2 = [pos[o2] - pos[o0], pos[o2 + 1] - pos[o0 + 1], pos[o2 + 2] - pos[o0 + 2]];
-
-                        hit = {
-                            layer: l,
-                            pos: [eye[0] + dir[0] * tt, eye[1] + dir[1] * tt, eye[2] + dir[2] * tt],
-                            normal: V.normalize(V.cross(e1, e2)),
-                            tag: null,
-                            scalars: null,
-                            tri: t
-                        };
-                    }
-                }
-            }
-            else
-            {
-                var pp = l.data.positions;
-                var cnt = l.gpu.count;
-                var shapeL = this.pickShape(l, viL);
-                var coreL = shapeL.core;
-                var armL = shapeL.arm;
-                var thickL = shapeL.thick;
-                var camBL = (this.views && this.views[viL])
-                    ? this.views[viL].camera.basis() : null;
-
-                var localCrossL = Infinity;
-                var localTL = Infinity;
-                var localPiL = -1;
-
-                for (var pi = 0; pi < cnt; pi++)
-                {
-                    var ax = pp[pi * 3] - eye[0];
-                    var ay = pp[pi * 3 + 1] - eye[1];
-                    var az = pp[pi * 3 + 2] - eye[2];
-                    var tp = ax * dir[0] + ay * dir[1] + az * dir[2];
-
-                    /* 同 rayPick：不能用深度剪枝，否则会挤掉正中心的点 */
-                    if (tp <= 0) { continue; }
-
-                    var cx2 = ax - dir[0] * tp;
-                    var cy2 = ay - dir[1] * tp;
-                    var cz2 = az - dir[2] * tp;
-
-                    var auL, avL;
-                    if (camBL)
-                    {
-                        var duL = cx2 * camBL.right[0] + cy2 * camBL.right[1] + cz2 * camBL.right[2];
-                        var dvL = cx2 * camBL.up[0] + cy2 * camBL.up[1] + cz2 * camBL.up[2];
-                        auL = Math.abs(duL);
-                        avL = Math.abs(dvL);
-                    }
-                    else
-                    {
-                        auL = avL = Math.sqrt(cx2 * cx2 + cy2 * cy2 + cz2 * cz2);
-                    }
-
-                    var inCoreL = (auL * auL + avL * avL) <= coreL * coreL;
-                    var distCrossL;
-
-                    if (inCoreL)
-                    {
-                        distCrossL = Math.sqrt(auL * auL + avL * avL);
-                    }
-                    else
-                    {
-                        if (auL > armL || avL > armL) { continue; }
-                        if (auL <= thickL) { distCrossL = avL; }
-                        else if (avL <= thickL) { distCrossL = auL; }
-                        else { continue; }
-                    }
-
-                    if (distCrossL < localCrossL ||
-                        (distCrossL === localCrossL && tp < localTL))
-                    {
-                        localCrossL = distCrossL;
-                        localTL = tp;
-                        localPiL = pi;
-                    }
-                }
-
-                if (localPiL >= 0)
-                {
-                    bestT = localTL;
-                    hit = {
-                        layer: l,
-                        pos: [pp[localPiL * 3], pp[localPiL * 3 + 1], pp[localPiL * 3 + 2]],
-                        normal: [0, 0, 1],
-                        tag: null,
-                        scalars: null,
-                        tri: -1
-                    };
-                }
-            }
-        }
-
-        return hit;
-    };
-
-    App.prototype.pickShape = function (layer, vi)
-    {
-        /* bbox 缺失时不能用 BBox.radius(null)，那会直接抛错、
-         * 让整个 rayPick 失效 —— 表现就是"完全拾取不到数据"。 */
-        var bb0 = layer.data && layer.data.bbox;
-        var fallbackR = (bb0 && bb0.min && bb0.max)
-            ? Math.max(global.MV.math.BBox.radius(bb0) * 0.012, 1e-6)
-            : 1.0;
-
-        var v = this.views && this.views[vi];
-        if (!v || !v.camera || !v.rect)
-        {
-            return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
-        }
-
-        var bb = layer.data.bbox;
-        if (!bb || !bb.min || !bb.max)
-        {
-            return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
-        }
-
-        var b = v.camera.basis();
-        var cx = (bb.min[0] + bb.max[0]) * 0.5 - b.eye[0];
-        var cy = (bb.min[1] + bb.max[1]) * 0.5 - b.eye[1];
-        var cz = (bb.min[2] + bb.max[2]) * 0.5 - b.eye[2];
-
-        var depth = cx * b.forward[0] + cy * b.forward[1] + cz * b.forward[2];
-        if (depth <= 1e-6) { depth = Math.sqrt(cx * cx + cy * cy + cz * cz); }
-        if (depth <= 1e-6)
-        {
-            return { core: fallbackR, arm: fallbackR, thick: fallbackR, perPx: fallbackR / 8 };
-        }
-
-        var viewH = Math.max(v.rect.h / (this.dpr || 1), 1);
-        var perPx = 2 * depth * Math.tan(v.camera.fov * 0.5) / viewH;
-
-        /* 点的屏幕半径（CSS 像素）：与渲染用的是同一套换算
-         *   devicePx = pointSize * pointScale * dpr
-         * 拾取只看 CSS 像素，所以 dpr 不参与。 */
-        var scale = (this.settings && this.settings.pointScale) || 1;
-        var ptPx = (layer.pointSize || 3) * scale;
-        var radiusPx = Math.max(ptPx * 0.5, 1);
-
-        /* 吸附区 = 中心圆 + 十字臂。
-         *
-         * 只有十字带时，斜向偏差稍大就会落空，实际操作很难瞄准；
-         * 只给圆形又会让斜向"不该吸"的点被吸进来。
-         * 两者叠加：中心一圈圆形兜底（容易点中），外侧靠十字臂延伸（精确）。
-         *
-         *   corePx   圆形半径：至少 12px
-         *   thickPx  臂半宽：  至少 6px（带宽 12px）
-         *   armPx    臂半长：  至少 22px（十字总长 44px）
-         * 三者都随点尺寸增长，点画得越大越容易点中。 */
-        var corePx = Math.max(radiusPx + 8, 12);
-        var thickPx = Math.max(radiusPx + 4, 6);
-        var armPx = Math.max(radiusPx + 16, 22);
-
-        return {
-            core: perPx * corePx,
-            arm: perPx * armPx,
-            thick: perPx * thickPx,
-            perPx: perPx
-        };
-    };
-
-    App.prototype.rayPick = function (clientX, clientY)
-    {
-        var V = global.MV.math.Vec3;
-        var ray = this.rayFromScreen(clientX, clientY);
-        var eye = ray.eye;
-        var dir = ray.dir;
-        var bestT = Infinity;
-        var hit = null;
-        var viPick = this.viewIndexAt(clientX);
-        var vPick = this.views && this.views[viPick];
-
-        for (var li = 0; li < this.layers.length; li++)
-        {
-            var l = this.layers[li];
-            if (!l.visible || !l.gpu)
-            {
-                continue;
-            }
-
-            /* 与渲染保持同一套可见性判断：不属于本视图槽位的图层不参与拾取，
-             * 否则射线会打到"屏幕上看不见的那一层"的背面。
-             *
-             * 但有一个例外：开启「叠加对面模型」时，对面槽位的图层会以半透明
-             * 形式画在本视图里（渲染的第一轮循环）—— 既然看得见，就必须能点。
-             * 早先只判断 slots 会把这类叠层一并挡掉，表现为"明明看得到却拾取不到"。 */
-            /* 单视图模式下渲染会把所有可见图层一起画（无视 slot），
-             * 拾取必须跟着放开，否则 B 槽的图层"看得见却点不到"。 */
-            /* [2026-11-17 用户要求] **拾取严格限定在本视图槽位**：
-             * 双窗共享同一坐标系时，左窗（A+S）不得点到右窗（B+S）的数据。
-             * 因此取消原来"ghost 叠层也参与拾取"的例外——对面槽位即使以半透明画出来，
-             * 也只是**视觉参照**，不可选。S 槽（公共叠加层）两窗都可见，仍允许拾取。 */
-            if (vPick && vPick.slots && !(this.settings && this.settings.singleView) &&
-                !vPick.slots[l.slot] && l.slot !== 'S')
-            {
-                continue;
-            }
-
-            if (l.kind === 'mesh')
-            {
-                var ld = l.data;
-                var pos = ld.uniqVerts || ld.positions;
-                var triIdx = ld.remap || null;
-                var tri = l.gpu.triCount;
-                // 分块粗筛：大模型只对射线穿过的块内三角形求交
-                var cand = pickCandidates(l, eye, dir, tri);
-                var nCand = cand ? cand.length : tri;
-                for (var ci2 = 0; ci2 < nCand; ci2++)
-                {
-                    var t = cand ? cand[ci2] : ci2;
-                    var t3 = t * 3;
-                    var o0 = (triIdx ? triIdx[t3] : t3) * 3;
-                    var o1 = (triIdx ? triIdx[t3 + 1] : t3 + 1) * 3;
-                    var o2 = (triIdx ? triIdx[t3 + 2] : t3 + 2) * 3;
-                    var tt = rayTriangle(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2], pos, o0, o1, o2);
-                    if (tt > 0 && tt < bestT)
-                    {
-                        bestT = tt;
-
-                        // 面法向（三角形两条边的叉积）
-                        var e1 = [pos[o1] - pos[o0], pos[o1 + 1] - pos[o0 + 1], pos[o1 + 2] - pos[o0 + 2]];
-                        var e2 = [pos[o2] - pos[o0], pos[o2 + 1] - pos[o0 + 1], pos[o2 + 2] - pos[o0 + 2]];
-
-                        hit = {
-                            layer: l,
-                            pos: [eye[0] + dir[0] * tt, eye[1] + dir[1] * tt, eye[2] + dir[2] * tt],
-                            normal: V.normalize(V.cross(e1, e2)),
-                            tag: null,
-                            scalars: null,
-                            tri: t
-                        };
-                    }
-                }
-            }
-            else
-            {
-                var pp = l.data.positions;
-                var cnt = l.gpu.count;
-                var shape = this.pickShape(l, viPick);
-                var coreW = shape.core;
-                var armW = shape.arm;
-                var thickW = shape.thick;
-
-                /* 相机平面内的两个轴，用来把「点到射线的垂足向量」
-                 * 分解成屏幕上的 (u, v) 偏移。 */
-                var camB = (this.views && this.views[viPick])
-                    ? this.views[viPick].camera.basis() : null;
-
-                /* 十字形判定：落在竖臂或横臂上才算命中，
-                 * 候选之间按「沿臂方向离十字中心的距离」排序 ——
-                 * 正中心最近，沿臂越远越靠后；斜向超出臂宽的点不参与。 */
-                var localCross = Infinity;
-                var localT = Infinity;
-                var localPi = -1;
-
-                for (var pi = 0; pi < cnt; pi++)
-                {
-                    var ax = pp[pi * 3] - eye[0];
-                    var ay = pp[pi * 3 + 1] - eye[1];
-                    var az = pp[pi * 3 + 2] - eye[2];
-                    var tp = ax * dir[0] + ay * dir[1] + az * dir[2];
-
-                    /* 这里【不能】用 tp >= bestT 剪枝。
-                     * bestT 是「已命中的最近深度」，而点云要选的是
-                     * 「十字上离中心最近」的点 —— 后者可能比已命中的更远。
-                     * 剪枝会让正中心的点被一个更近但偏心的点挤掉。 */
-                    if (tp <= 0)
-                    {
-                        continue;
-                    }
-                    var ddx = ax - dir[0] * tp;
-                    var ddy = ay - dir[1] * tp;
-                    var ddz = az - dir[2] * tp;
-
-                    var au, av;
-                    if (camB)
-                    {
-                        var du = ddx * camB.right[0] + ddy * camB.right[1] + ddz * camB.right[2];
-                        var dv = ddx * camB.up[0] + ddy * camB.up[1] + ddz * camB.up[2];
-                        au = Math.abs(du);
-                        av = Math.abs(dv);
-                    }
-                    else
-                    {
-                        au = av = Math.sqrt(ddx * ddx + ddy * ddy + ddz * ddz);
-                    }
-
-                    /* 中心圆内：一律算命中，距离用欧氏距离；
-                     * 圆外但仍落在十字臂上：按「沿臂偏移」计距离。
-                     * 这样中心附近好点，稍远时十字臂还能兜住。 */
-                    var inCore = (au * au + av * av) <= coreW * coreW;
-                    var distCross;
-
-                    if (inCore)
-                    {
-                        distCross = Math.sqrt(au * au + av * av);
-                    }
-                    else
-                    {
-                        if (au > armW || av > armW) { continue; }
-                        if (au <= thickW) { distCross = av; }        // 竖臂
-                        else if (av <= thickW) { distCross = au; }   // 横臂
-                        else { continue; }                            // 十字之外
-                    }
-
-                    if (distCross < localCross ||
-                        (distCross === localCross && tp < localT))
-                    {
-                        localCross = distCross;
-                        localT = tp;
-                        localPi = pi;
-                    }
-                }
-
-                if (localPi >= 0)
-                {
-                    bestT = localT;
-                    var d = l.data;
-                    hit = {
-                        layer: l,
-                        pos: [pp[localPi * 3], pp[localPi * 3 + 1], pp[localPi * 3 + 2]],
-                        normal: d.normals
-                            ? [d.normals[localPi * 3], d.normals[localPi * 3 + 1], d.normals[localPi * 3 + 2]]
-                            : null,
-                        tag: (d.tags && d.tags.length > localPi) ? d.tags[localPi] : null,
-                        scalars: null,
-                        index: localPi
-                    };
-
-                    if (d.scalars && d.scalars.length)
-                    {
-                        hit.scalars = [];
-                        for (var si = 0; si < d.scalars.length; si++)
-                        {
-                            hit.scalars.push({
-                                name: d.scalars[si].name,
-                                value: d.scalars[si].values[localPi]
-                            });
-                        }
-                    }
-                }
-            }
-        }
-
-        return hit;
-    };
-
-    }
-
-    /* 拾取状态：光标、模式开关、点列表、旋转中心 */
-    function installPickStateMethods()
-    {
-        var App = global.MV && global.MV.App;
-        if (!App) { return; }
-
-    App.prototype.pickTarget = function (clientX, clientY)
-    {
-        var hit = this.rayPick(clientX, clientY);
-        if (!hit)
-        {
-            hooks.notify('未拾取到数据（Ctrl + 左键单击模型，或先点「重设」）');
-            return;
-        }
-
-        this.views[this.viewIndexAt(clientX)].camera.target = hit.pos.slice();
-        this.markDirty();
-        hooks.notify('旋转中心已设为 (' + hit.pos[0].toFixed(2) + ', ' +
-            hit.pos[1].toFixed(2) + ', ' + hit.pos[2].toFixed(2) + ')');
-    };
-
-    App.prototype.setPickCursor = function (on)
-    {
-        if (!this.canvas) { return; }
-        if (on) { this.canvas.classList.add('picking'); }
-        else { this.canvas.classList.remove('picking'); }
-    };
-
-    /* 光标由四个来源共享：拾取模式、设旋转中心、N-N 选点、框选临时锁。
-     * 用户视角锁不参与：锁定后这些工具照常用，准星不能被锁掉。 */
-    App.prototype._syncPickCursor = function ()
-    {
-        this.setPickCursor(!!(this.pickInfo || this.pickMode ||
-            this.suppressPick || this.cameraLockSeg));
-    };
-
-    App.prototype.setPickInfo = function (on)
-    {
-        this.pickInfo = !!on;
-        if (this.pickInfo)
-        {
-            this.pickPoints = this.pickPoints || [];
-            this._syncPickCursor();
-            hooks.notify('拾取模式：在数据上单击取点，Esc 退出');
-        }
-        else
-        {
-            /* 退出即清空。原来只切光标、保留 pickPoints，于是：
-             *   - 视图里的序号标签一直挂着
-             *   - renderPickBar 的判断是「未激活且无点才隐藏」，
-             *     点还在就照样显示，信息栏也留在那儿
-             * 下次进入拾取模式还会看到上次的残留。 */
-            this.pickPoints = [];
-            this._syncPickCursor();
-            hooks.notify('已退出拾取模式');
-        }
-
-        // pickPoints 已清空，这里传进去的就是空数组，信息栏随之隐藏
-        hooks.renderPickBar(this.pickPoints || [], this.pickInfo);
-
-
-        this.markDirty();
-    };
-
-    App.prototype.togglePickInfo = function ()
-    {
-        this.setPickInfo(!this.pickInfo);
-    };
-
-    App.prototype.addPickPoint = function (clientX, clientY)
-    {
-        var hit = this.rayPick(clientX, clientY);
-        if (!hit)
-        {
-            hooks.notify('未拾取到数据（点在模型或点云上）');
-            return;
-        }
-
-        this.pickPoints = this.pickPoints || [];
-        /* 不限个数：边长 / 角度取最近几个点计算，其余照样在信息栏列出坐标。
-         * 原来超过 3 个就 shift() 掉最早的，等于不能多点参照。 */
-        this.pickPoints.push(hit);
-
-        hooks.renderPickBar(this.pickPoints, true);
-        hooks.notify('已拾取 ' + this.pickPoints.length + ' 个点（Esc 退出）');
-        this.markDirty();
-    };
-
-    App.prototype.clearPicks = function ()
-    {
-        this.pickPoints = [];
-        hooks.renderPickBar([], this.pickInfo);
-        this.markDirty();
-    };
-
-    App.prototype.beginPickCenter = function ()
-    {
-        this.pickMode = true;
-        this._syncPickCursor();
-        hooks.notify('点击模型表面设置旋转中心（Esc 取消）');
-    };
-
-    App.prototype.cancelPickCenter = function ()
-    {
-        if (!this.pickMode)
-        {
-            return;
-        }
-        this.pickMode = false;
-        if (this.canvas) { this.canvas.style.cursor = ''; }
-        this._syncPickCursor();
-        hooks.notify('已取消设置旋转中心');
-    };
-
-    }
-
-    function installPickMethods()
-    {
-        installRayMethods();
-        installPickQueryMethods();
-        installPickStateMethods();
-    }
-
-    global.MV.algo = global.MV.algo || {};
-    global.MV.algo.installAppMethods = installPickMethods;
-    global.MV.algo.bindHooks = bindHooks;
-
-    /* 裁剪的交互入口（app 绑定按钮 / 键盘后调用） */
-    global.MV.algo.currentMode = currentMode;
-    global.MV.algo.toggleMode = toggleMode;
-    global.MV.algo.applySplit = applySplit;
-    global.MV.algo.mergeData = mergeData;
-    global.MV.algo.cancelEdit = cancelEdit;
-    global.MV.algo.onKey = onKey;
-    global.MV.algo.demoIfRequested = demoIfRequested;
-
-    /* 裁剪改造：追加选区 / 撤销 / 状态查询 */
-    global.MV.algo.setMode = setMode;
-    global.MV.algo.togglePreview = togglePreview;
-    global.MV.algo.beginAppend = beginAppend;
-    global.MV.algo.undoSelection = undoSelection;
-    global.MV.algo.hasPreview = hasPreview;
-    global.MV.algo.selectionCount = selectionCount;
 
 })(window);
 

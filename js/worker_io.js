@@ -3431,7 +3431,7 @@
 
 /* ==================== Worker 专属：预处理 / 拾取网格 / 消息协议 ====================
  * 仅当在 Worker 中运行时注册（主线程加载 worker_io.js 时不执行）。
- * 由 worker_align.js 同一手法保证 core.js 的 window IIFE 可用。
+ * 由 worker_algo.js 同一手法保证 core.js 的 window IIFE 可用。
  */
 if (typeof importScripts === 'function')
 {
@@ -3529,56 +3529,10 @@ if (typeof importScripts === 'function')
             return { verts: an.uniqVerts, idx: an.remap, vcount: an.vertCount };
         }
 
-        /* 拾取空间网格：三角形 AABB 覆盖的格子登记三角形编号。
-         * 与 ensurePickGrid 的实现一致；只在 PICK_GRID_MIN_TRIS 以上才值得建。 */
+        /* 拾取网格统一走 algo.js 的 CSR 实现，避免两套口径。 */
         function buildPickGrid(positions, indices, tri, N)
         {
-            var mnx = Infinity, mny = Infinity, mnz = Infinity;
-            var mxx = -Infinity, mxy = -Infinity, mxz = -Infinity;
-            for (var i = 0; i < positions.length; i += 3)
-            {
-                var x = positions[i], y = positions[i + 1], z = positions[i + 2];
-                if (x < mnx) { mnx = x; } if (x > mxx) { mxx = x; }
-                if (y < mny) { mny = y; } if (y > mxy) { mxy = y; }
-                if (z < mnz) { mnz = z; } if (z > mxz) { mxz = z; }
-            }
-            var sx = ((mxx - mnx) / N) || 1;
-            var sy = ((mxy - mny) / N) || 1;
-            var sz = ((mxz - mnz) / N) || 1;
-            var cells = new Array(N * N * N);
-            for (var t = 0; t < tri; t++)
-            {
-                var t3 = t * 3;
-                var o0 = (indices ? indices[t3] : t3) * 3;
-                var o1 = (indices ? indices[t3 + 1] : t3 + 1) * 3;
-                var o2 = (indices ? indices[t3 + 2] : t3 + 2) * 3;
-                var tx0 = Math.min(positions[o0], positions[o1], positions[o2]);
-                var tx1 = Math.max(positions[o0], positions[o1], positions[o2]);
-                var ty0 = Math.min(positions[o0 + 1], positions[o1 + 1], positions[o2 + 1]);
-                var ty1 = Math.max(positions[o0 + 1], positions[o1 + 1], positions[o2 + 1]);
-                var tz0 = Math.min(positions[o0 + 2], positions[o1 + 2], positions[o2 + 2]);
-                var tz1 = Math.max(positions[o0 + 2], positions[o1 + 2], positions[o2 + 2]);
-                var i0 = Math.min(N - 1, Math.max(0, Math.floor((tx0 - mnx) / sx)));
-                var i1 = Math.min(N - 1, Math.max(0, Math.floor((tx1 - mnx) / sx)));
-                var j0 = Math.min(N - 1, Math.max(0, Math.floor((ty0 - mny) / sy)));
-                var j1 = Math.min(N - 1, Math.max(0, Math.floor((ty1 - mny) / sy)));
-                var k0 = Math.min(N - 1, Math.max(0, Math.floor((tz0 - mnz) / sz)));
-                var k1 = Math.min(N - 1, Math.max(0, Math.floor((tz1 - mnz) / sz)));
-                for (var ci = i0; ci <= i1; ci++)
-                {
-                    for (var cj = j0; cj <= j1; cj++)
-                    {
-                        for (var ck = k0; ck <= k1; ck++)
-                        {
-                            var key = (ci * N + cj) * N + ck;
-                            if (!cells[key]) { cells[key] = []; }
-                            cells[key].push(t);
-                        }
-                    }
-                }
-            }
-            return { tri: tri, N: N, mnx: mnx, mny: mny, mnz: mnz,
-                     sx: sx, sy: sy, sz: sz, cells: cells };
+            return self.MV.algoCore.buildPickGrid(positions, indices, tri, N);
         }
 
         self.onmessage = async function (ev)
