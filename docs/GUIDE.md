@@ -12,6 +12,10 @@
 | --- | --- | --- |
 | 直接打开 | 双击 `index.html` | 推荐 Chrome / Edge（需支持 WebGL2） |
 | 本地服务 | 双击 `serve.bat` | 默认 <http://127.0.0.1:8765/>，浏览器对 `file://` 有限制时使用 |
+| CLI 导入 | `serve.bat "<绝对路径>" [A\|B\|S] [第二文件] [槽位]` | 启动时自动导入；服务运行后也可在同一个 cmd 里输入 `load "<绝对路径>" [A\|B\|S]` 随时导入，便于自动化验证；也支持 `--file/--slot/--file2/--slot2` |
+| 场景自动化 | `serve.bat --scenario <json> --out <dir> [--scenario-exit]` | 按 JSON 步骤自动导入、设投影、适应视图并截图，输出 `report.json` 与 PNG |
+
+场景 JSON 目前支持 `load / projection / ghost / fit / wait / screenshot` 六类步骤；路径仍受 `/file` 白名单限制。截图使用与手动截图相同的 WebGL + DOM 合成逻辑，`report.json` 记录每步结果和图层统计。
 
 ---
 

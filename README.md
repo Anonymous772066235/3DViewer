@@ -1,6 +1,7 @@
 # 3D Viewer
 
 > 零依赖的 WebGL2 三维查看器，用于网格与点云的双窗并排对比。无需构建，开箱即用。
+> 当前版本：`1.0.6.0`。
 
 ![双窗并排对比：左窗点云按方向着色，右窗点云叠加在灰色 ghost 上](docs/images/dual-window.png)
 
@@ -8,7 +9,7 @@
 
 **在线演示**：<https://anonymous772066235.github.io/3DViewer/>（GitHub Pages 静态发布，查看 / 配准 / 测量 / 裁剪 / 导出均可使用）。
 
-本地使用：双击 `serve.bat` 打开可获得完整能力（独立线程配准、路径载入）；直接双击 `index.html` 也能看模型，但导入与配准回退主线程、大文件会卡（见[两种打开方式](#两种打开方式推荐-servebat)与[性能差异](#性能差异)）。
+本地使用：双击 `serve.bat` 打开可获得完整能力（独立线程配准、路径载入、命令行导入与场景自动化）；直接双击 `index.html` 也能看模型，但导入与配准回退主线程、大文件会卡（见[两种打开方式](#两种打开方式推荐-servebat)与[性能差异](#性能差异)）。
 
 ---
 
@@ -71,6 +72,8 @@ index.html?single=1&url=model.stl&slot=A&url2=model_points.xyz&slot2=B
 | **双窗并排** | 左右两个独立视口各放一份数据，相机可独立或同步；支持把一侧作半透明叠加层投到另一侧 |
 | **多格式** | STL（binary / ASCII）、OBJ、PLY、OFF、GLB / glTF、PCD（ascii / binary）、点云文本（xyz / csv / txt / pts …） |
 | **三维裁剪** | 矩形 / 多边形框选，空格连续追加选区，一次拆成「选中」与「剩余」两个图层 |
+| **投影方式** | 默认正交，可切透视；左键绕光标下表面点旋转，滚轮朝光标缩放 |
+| **场景 CLI** | 启动时导入、运行中 `load` 命令、JSON 场景自动执行 + 截图 + `report.json` |
 | **孔径测量** | 点击拾取点位，实时计算两点距离 |
 | **数据对齐** | N-N 手动选点配准（三维序号标记 + 实时 RMS）、ICP 精配准（可选 4PCS 全局粗配准）、4×4 矩阵直接编辑与取逆 |
 | **标量场着色** | 点云按字段着色，带色标条与分布直方图 |
@@ -90,6 +93,29 @@ index.html?single=1&url=model.stl&slot=A&url2=model_points.xyz&slot2=B
 ```
 
 浏览器自动打开 `http://127.0.0.1:8765/`。
+
+### 命令行导入
+
+```bat
+serve.bat "D:\data\a.stl" A
+serve.bat "D:\data\a.stl" A "D:\data\b.ply" B
+```
+
+服务启动后也可以直接在同一个 cmd 窗口输入：
+
+```bat
+load "D:\data\c.stl" B
+```
+
+路径需位于 `HOLEOPT_DATA` 或 `HOLEOPT_SEARCH` 白名单内。
+
+### 场景自动化与截图
+
+```bat
+serve.bat --scenario scenarios/regress.json --out _artifacts/run1 --scenario-exit
+```
+
+`scenario.json` 支持 `load / projection / ghost / fit / wait / screenshot` 步骤，结束后在输出目录生成 PNG 与 `report.json`。
 
 ### 手动启动
 
@@ -168,6 +194,7 @@ fetch('js/core.js')
 1. 顶栏 **载入** → 选择文件
 2. 把文件**拖到窗口**里
 3. URL 直达：`index.html?url=<相对路径>&slot=B`
+4. CLI：`serve.bat "<绝对路径>" A`，或在服务 cmd 中输入 `load "<绝对路径>" B`
 
 **载入菜单里保留最近 10 个**，点一下即可重开，不用再翻目录。
 
@@ -260,9 +287,9 @@ PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，�
 
 | 操作 | 功能 |
 |---|---|
-| 左键拖拽 | 旋转 |
+| 左键拖拽 | 绕光标下表面点旋转（无表面时绕视线平面焦点） |
 | 中键 / 右键拖拽 | 平移 |
-| 滚轮 | 缩放 |
+| 滚轮 | 朝光标位置缩放 |
 | `Ctrl` + 左键 | 点击模型表面设为旋转中心 |
 | 单击图层 | 选中，属性面板显示详情 |
 | 双击图层 | 视角聚焦到该图层 |
@@ -317,8 +344,11 @@ PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，�
 ```
 3DViewer/
 ├── index.html            单页入口
-├── serve.bat             一键启动本地服务
+├── serve.bat             一键启动本地服务 / CLI 导入 / 场景自动化
 ├── README.md / CHANGELOG.md / LICENSE
+├── server/
+│   ├── serve.py          静态服务 + CLI / 场景接口
+│   └── bridge.py         同源 optimize 桥接
 ├── assets/
 │   └── icons/            运行时图标（favicon + 顶栏标记）
 ├── css/style.css         深浅两套主题变量

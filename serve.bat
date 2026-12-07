@@ -68,7 +68,7 @@ if not defined PY (
 )
 
 set "VIEWER_PORT=%PORT%"
-%PY% "%DIR%server\serve.py"
+%PY% "%DIR%server\serve.py" %*
 echo.
 echo Server stopped. Press any key to close this window...
 pause >nul

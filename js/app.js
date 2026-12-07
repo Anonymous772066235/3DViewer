@@ -988,6 +988,16 @@
         {
             this.loadFromUrl(autoUrl2, pickSlot(params.get('slot2'), 'A')).catch(function () {});
         }
+
+        // 服务运行期间从 cmd 输入的 load 命令，由页面轮询 /commands 接收
+        this.startCommandPolling();
+
+        // ?scenario=/scenario：按 JSON 场景自动执行并回传截图 / 报告
+        var scenarioUrl = params.get('scenario');
+        if (scenarioUrl)
+        {
+            this.runScenario(scenarioUrl);
+        }
     };
 
     /* 载入历史点一条：
@@ -1050,8 +1060,18 @@
             var buf = await resp.arrayBuffer();
             /* 下载耗时记在 File 上，载入的汇总日志会把它算进总时长 */
             file_dl = global.MV.ui.nowMs() - tDl;
-            // /file?path=... 这类地址的末段没有文件名，允许调用方直接给
-            var name = nameHint || decodeURIComponent((url.split('/').pop() || 'model').split('?')[0]);
+            // /file?path=... 这类地址的末段没有文件名，优先从 path 参数取 basename
+            var name = nameHint;
+            if (!name)
+            {
+                var pm = /[?&]path=([^&]+)/.exec(url);
+                if (pm)
+                {
+                    try { name = decodeURIComponent(pm[1]).split(/[\\/]/).pop(); }
+                    catch (e) { name = pm[1].split(/[\\/]/).pop(); }
+                }
+            }
+            name = name || decodeURIComponent((url.split('/').pop() || 'model').split('?')[0]);
             var file = new global.File([buf], name);
             file._downloadMs = file_dl;
             global.MV.ui.setProgress(false, '', undefined, 'download');
@@ -1075,6 +1095,42 @@
             global.MV.ui.setInfo('URL 载入失败: ' + err.message +
                 '（file:// 下无法读取本地文件，请用 serve.bat 启动本地服务）', false, 'fail');
         }
+    };
+
+    /* 运行时命令：serve.bat 的 cmd 窗口里输入 load <path> [slot] 后，
+     * 服务端放入 /commands 队列；页面每秒取一次并串行导入，避免并发 addFiles。 */
+    App.prototype.startCommandPolling = function ()
+    {
+        if (this._commandTimer || global.location.protocol === 'file:')
+        {
+            return;
+        }
+        var self = this;
+        this._commandTimer = global.setInterval(function ()
+        {
+            global.fetch('/commands', { cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (data)
+                {
+                    var cmds = data && data.commands;
+                    if (!cmds || !cmds.length) { return; }
+                    var chain = Promise.resolve();
+                    for (var i = 0; i < cmds.length; i++)
+                    {
+                        (function (cmd)
+                        {
+                            if (!cmd || !cmd.path) { return; }
+                            chain = chain.then(function ()
+                            {
+                                return self.loadFromUrl(
+                                    '/file?path=' + encodeURIComponent(cmd.path),
+                                    cmd.slot || 'A');
+                            }).catch(function () { /* 单条失败不影响后续 */ });
+                        })(cmds[i]);
+                    }
+                })
+                .catch(function () { /* 服务未就绪时静默重试 */ });
+        }, 1000);
     };
 
     /* ---------------- 尺寸 / 视图矩形 ---------------- */
@@ -3622,6 +3678,199 @@
         };
         img.src = url;
     }
+
+    /* 场景自动化用：与截图完全相同的合成逻辑，但返回 Blob 而不是下载。 */
+    App.prototype.capturePngBlob = function (callback)
+    {
+        this.renderFrame();
+        if (this.onAfterRender) { this.onAfterRender(); }
+
+        var src = this.grabImage();
+        var out = document.createElement('canvas');
+        out.width = src.width;
+        out.height = src.height;
+        var g = out.getContext('2d');
+        var bg = this.settings.bg;
+        g.fillStyle = (bg && bg.length === 3)
+            ? 'rgb(' + Math.round(bg[0] * 255) + ',' + Math.round(bg[1] * 255) + ',' + Math.round(bg[2] * 255) + ')'
+            : '#0d111a';
+        g.fillRect(0, 0, out.width, out.height);
+        g.drawImage(src, 0, 0);
+
+        var finish = function ()
+        {
+            out.toBlob(function (blob) { callback(blob || null); }, 'image/png');
+        };
+        var area = document.getElementById('view-area');
+        if (!area) { finish(); return; }
+        area.classList.add('domraster-capture');
+        try
+        {
+            domRasterOverlay(area, function (overlay)
+            {
+                area.classList.remove('domraster-capture');
+                if (overlay) { g.drawImage(overlay, 0, 0, out.width, out.height); }
+                finish();
+            });
+        }
+        catch (e)
+        {
+            area.classList.remove('domraster-capture');
+            finish();
+        }
+    };
+
+    /* 场景自动化：按服务端下发的 JSON 步骤串行执行，最后回传截图与报告。 */
+    App.prototype.runScenario = function (url)
+    {
+        var self = this;
+        var report = { startedAt: new Date().toISOString(), steps: [] };
+
+        function postJson(path, payload)
+        {
+            return global.fetch(path, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+        }
+
+        function wait(ms)
+        {
+            return new Promise(function (resolve) { global.setTimeout(resolve, ms); });
+        }
+
+        function blobUrl(blob)
+        {
+            return new Promise(function (resolve)
+            {
+                var fr = new global.FileReader();
+                fr.onload = function () { resolve(fr.result); };
+                fr.readAsDataURL(blob);
+            });
+        }
+
+        function setSegmented(id, value)
+        {
+            var sel = document.getElementById(id);
+            if (!sel) { return; }
+            sel.value = value;
+            var ev = document.createEvent('HTMLEvents');
+            ev.initEvent('change', true, false);
+            sel.dispatchEvent(ev);
+        }
+
+        function setCheckbox(id, checked)
+        {
+            var el = document.getElementById(id);
+            if (!el || el.checked === !!checked) { return; }
+            el.checked = !!checked;
+            var ev = document.createEvent('HTMLEvents');
+            ev.initEvent('change', true, false);
+            el.dispatchEvent(ev);
+        }
+
+        global.fetch(url, { cache: 'no-store' })
+            .then(function (r) { return r.json(); })
+            .then(function (scenario)
+            {
+                var chain = Promise.resolve();
+                (scenario.steps || []).forEach(function (step)
+                {
+                    chain = chain.then(function ()
+                    {
+                        var rec = { op: step.op || '', ok: true };
+                        var p = Promise.resolve();
+
+                        if (step.op === 'load')
+                        {
+                            if (step.error) { throw new Error(step.error); }
+                            p = self.loadFromUrl('/file?path=' +
+                                encodeURIComponent(step.path || step.file), step.slot || 'A');
+                        }
+                        else if (step.op === 'projection')
+                        {
+                            setSegmented('opt-projection', step.mode === 'perspective' ? 'perspective' : 'ortho');
+                        }
+                        else if (step.op === 'ghost')
+                        {
+                            setCheckbox('opt-ghost', step.enabled !== false);
+                            var radio = document.getElementById(step.mode === 'solid'
+                                ? 'opt-ghost-solid' : 'opt-ghost-trans');
+                            if (radio)
+                            {
+                                radio.checked = true;
+                                var rev = document.createEvent('HTMLEvents');
+                                rev.initEvent('change', true, false);
+                                radio.dispatchEvent(rev);
+                            }
+                        }
+                        else if (step.op === 'fit')
+                        {
+                            self.fitAll();
+                            self.markDirty();
+                        }
+                        else if (step.op === 'wait')
+                        {
+                            p = wait(Math.max(0, Number(step.ms) || 300));
+                        }
+                        else if (step.op === 'screenshot')
+                        {
+                            var name = step.name || 'shot.png';
+                            p = new Promise(function (resolve, reject)
+                            {
+                                self.capturePngBlob(function (blob)
+                                {
+                                    if (!blob) { reject(new Error('capture failed')); return; }
+                                    blobUrl(blob).then(function (data)
+                                    {
+                                        resolve(postJson('/artifact', { name: name, data: data }));
+                                    });
+                                });
+                            });
+                            rec.name = name;
+                        }
+                        else
+                        {
+                            rec.ok = false;
+                            rec.error = 'unknown op';
+                        }
+
+                        return p.then(function ()
+                        {
+                            report.steps.push(rec);
+                        }, function (err)
+                        {
+                            rec.ok = false;
+                            rec.error = String(err && err.message ? err.message : err);
+                            report.steps.push(rec);
+                        });
+                    });
+                });
+                return chain;
+            })
+            .then(function ()
+            {
+                report.finishedAt = new Date().toISOString();
+                report.layers = self.layers.map(function (l)
+                {
+                    return {
+                        name: l.name, slot: l.slot, kind: l.kind,
+                        visible: !!l.visible,
+                        count: l.data && l.data.count || 0
+                    };
+                });
+                report.ok = report.steps.every(function (s) { return s.ok !== false; });
+                return postJson('/scenario-result', report);
+            })
+            .catch(function (err)
+            {
+                report.finishedAt = new Date().toISOString();
+                report.ok = false;
+                report.error = String(err && err.message ? err.message : err);
+                postJson('/scenario-result', report);
+            });
+    };
 
     /* 静默像素级截图：WebGL 底图 + DOM 覆盖层原生栅格化。 */
     App.prototype.screenshot = function ()

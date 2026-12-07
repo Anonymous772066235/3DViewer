@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.9" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.9" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.9" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.9" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.9" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.9" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.0" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.6.0" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.0" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.6.0" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.6.0" />
+<link rel="stylesheet" href="css/style.css?v=1.0.6.0" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -104,7 +104,7 @@
             <!-- 工具与插件：入口进菜单，不占顶栏 -->
             <!-- ===== 工具菜单 BEGIN（拾取 / 变换 / 法向 / 裁剪 / 合并 / 视角；注释掉整块即关闭） ===== -->
             <div id="tool-menu-wrap" class="menu-wrap">
-                <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 法向 / 裁剪 / 合并选中图层 / 视角">工具</button>
+                <button id="btn-tools" class="menu-btn" title="工具：拾取 / 变换 / 法向 / 裁剪 / 合并 / 视角">工具</button>
                 <div id="tools-menu" class="menu hidden">
                     <button id="btn-pick" class="has-kbd" title="在数据上取点并测量边长 / 角度（快捷键 P）"><span class="menu-text">拾取</span><span class="kbd">P</span></button>
                     <button id="btn-xform" title="手动编辑 4×4 矩阵并应用，可用逆矩阵回退">变换</button>
@@ -112,7 +112,7 @@
                     <!-- ===== 三维编辑 BEGIN（注释掉这一行即关闭裁剪入口） ===== -->
                     <button id="btn-seg" title="矩形 / 多边形选面并拆分图层（快捷键 C）">裁剪</button>
                     <!-- ===== 三维编辑 END ===== -->
-                    <button id="btn-merge" title="把多选的同类图层合并为一个数据对象（源层隐藏）">合并选中图层</button>
+                    <button id="btn-merge" title="把多选的同类图层合并为一个数据对象（源层隐藏）">合并</button>
                     <div class="menu-sep"></div>
                     <button id="btn-views" title="命名视角：切换 / 新增（新增快捷键 Shift+V）">视角 ▸</button>
                 </div>
@@ -889,14 +889,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.9"></script>
-    <script src="js/algo.js?v=1.0.5.9"></script>
-    <script src="js/worker_io.js?v=1.0.5.9"></script>
-    <script src="js/render.js?v=1.0.5.9"></script>
+    <script src="js/core.js?v=1.0.6.0"></script>
+    <script src="js/algo.js?v=1.0.6.0"></script>
+    <script src="js/worker_io.js?v=1.0.6.0"></script>
+    <script src="js/render.js?v=1.0.6.0"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.9"></script>
-    <script src="js/ui.js?v=1.0.5.9"></script>
-    <script src="js/app.js?v=1.0.5.9"></script>
+    <script src="js/optimize.js?v=1.0.6.0"></script>
+    <script src="js/ui.js?v=1.0.6.0"></script>
+    <script src="js/app.js?v=1.0.6.0"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

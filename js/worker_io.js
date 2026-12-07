@@ -2234,7 +2234,7 @@
         if (UNSUPPORTED_HINT[ext]) { return ''; }
 
         // 无扩展名：读取头部嗅探
-        var buf = await readSlice(file, 0, Math.min(file.size, 64));
+        var buf = await readSlice(file, 0, Math.min(file.size, 84));
         var dv = new DataView(buf);
         if (file.size >= 84)
         {
