@@ -4447,15 +4447,36 @@
             }
             var vi = self.viewIndexAt(e.clientX);
             self.lastActiveView = vi;
-            self.drag = {
+            var q = self.ndcAt(e.clientX, e.clientY);
+            var cam = self.views[vi].camera;
+            var d = {
                 vi: vi,
                 mode: (e.button === 0) ? 'orbit' : 'pan',
                 x: e.clientX,
                 y: e.clientY,
                 sx: e.clientX,
                 sy: e.clientY,
-                moved: 0
+                moved: 0,
+                pivot: null,
+                ndcX: q.ndcX,
+                ndcY: q.ndcY,
+                aspect: q.aspect
             };
+            if (d.mode === 'orbit')
+            {
+                d.pivot = cam.screenFocus(q.ndcX, q.ndcY, q.aspect);
+                /* 异步精确拾取：拖动未开始前替换为真实表面点 */
+                Promise.resolve(self.rayPick ? self.rayPick(e.clientX, e.clientY) : null)
+                    .then(function (hit)
+                    {
+                        if (self.drag === d && d.moved < 5 && hit && hit.pos)
+                        {
+                            d.pivot = hit.pos.slice();
+                        }
+                    })
+                    .catch(function () { /* 拾取失败就保留投影平面焦点 */ });
+            }
+            self.drag = d;
             try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
             canvas.classList.add('dragging');
             e.preventDefault();
@@ -4484,7 +4505,7 @@
             var cam = self.views[d.vi].camera;
             if (d.mode === 'orbit')
             {
-                cam.orbit(dx, dy);
+                cam.orbitAround(dx, dy, d.pivot);
             }
             else
             {
@@ -4565,11 +4586,11 @@
             }
 
             e.preventDefault();
-            var vi = self.viewIndexAt(e.clientX);
-            self.lastActiveView = vi;
-            var cam = self.views[vi].camera;
+            var q = self.ndcAt(e.clientX, e.clientY);
+            self.lastActiveView = q.vi;
+            var cam = self.views[q.vi].camera;
             var delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
-            cam.zoom(delta);
+            cam.zoomAt(delta, q.ndcX, q.ndcY, q.aspect);
             self.markDirty();
         }, { passive: false });
 
@@ -5022,7 +5043,8 @@
             return null;
         }
 
-        /* 三角形 → 过视点的棱柱平面（内侧 = dot(n,p) <= d） */
+        /* 三角形 → 框选棱柱平面（内侧 = dot(n,p) <= d）
+         * 透视：平面过视点；正交：平面由平行射线与该边共同确定。 */
         function prismPlanes(tri)
         {
             var V = global.MV.math.Vec3;
@@ -5031,42 +5053,41 @@
             var cam = a.views[vi].camera;
             var rect = a.views[vi].rect;
             var dpr = a.dpr || 1;
-            var eye = cam.getPosition();
+            var isOrtho = cam.projection === 'ortho';
             var b = cam.basis();
-            var tanH = Math.tan(cam.fov * 0.5);
             var aspect = rect.w / Math.max(rect.h, 1);
 
-            function dirOf(p)
+            function rayOf(p)
             {
                 var nx = (p.x * dpr - rect.x) / Math.max(rect.w, 1) * 2 - 1;
                 var ny = 1 - (p.y * dpr - rect.y) / Math.max(rect.h, 1) * 2;
-                return V.normalize([
-                    b.forward[0] + b.right[0] * nx * tanH * aspect + b.up[0] * ny * tanH,
-                    b.forward[1] + b.right[1] * nx * tanH * aspect + b.up[1] * ny * tanH,
-                    b.forward[2] + b.right[2] * nx * tanH * aspect + b.up[2] * ny * tanH
-                ]);
+                return cam.screenRay(nx, ny, aspect);
             }
 
-            var center = dirOf({
+            var centerP = {
                 x: (tri[0].x + tri[1].x + tri[2].x) / 3,
                 y: (tri[0].y + tri[1].y + tri[2].y) / 3
-            });
+            };
+            var centerRay = rayOf(centerP);
+            var centerRef = isOrtho ? centerRay.origin : b.eye;
 
             var planes = [];
             for (var i = 0; i < 3; i++)
             {
-                var d0 = dirOf(tri[i]);
-                var d1 = dirOf(tri[(i + 1) % 3]);
-                var raw = V.cross(d0, d1);
+                var r0 = rayOf(tri[i]);
+                var r1 = rayOf(tri[(i + 1) % 3]);
+                var raw = isOrtho
+                    ? V.cross(b.forward, V.sub(r1.origin, r0.origin))
+                    : V.cross(r0.dir, r1.dir);
                 var len = Math.sqrt(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]);
                 if (len < 1e-9) { return null; }
                 var n = [raw[0] / len, raw[1] / len, raw[2] / len];
-                // 内侧判据为 dot(n,p) <= d，n 必须指向三角形外侧
-                if (V.dot(n, center) > 0)
+                var ref = isOrtho ? r0.origin : b.eye;
+                if (V.dot(n, V.sub(centerRef, ref)) > 0)
                 {
                     n = [-n[0], -n[1], -n[2]];
                 }
-                planes.push({ n: n, d: V.dot(n, eye) });
+                planes.push({ n: n, d: V.dot(n, ref) });
             }
             return planes;
         }
@@ -6309,8 +6330,11 @@
             var tanH = Math.tan(cam.fov * 0.5);
             var aspect = rect.w / Math.max(rect.h, 1);
 
-            var px = ((xc / (zc * tanH * aspect)) + 1) / 2 * rect.w + rect.x;
-            var py = (1 - (yc / (zc * tanH))) / 2 * rect.h + rect.y;
+            var isOrtho = cam.projection === 'ortho';
+            var scaleH = isOrtho ? Math.max(cam.orthoScale, 1e-6) : zc * tanH;
+            var scaleW = scaleH * aspect;
+            var px = ((xc / Math.max(scaleW, 1e-12)) + 1) / 2 * rect.w + rect.x;
+            var py = (1 - (yc / Math.max(scaleH, 1e-12))) / 2 * rect.h + rect.y;
 
             /* 落在本视图矩形外就不返回 —— 双视图并排时，
              * 一个点只应出现在真正看得到它的那一侧。 */
@@ -6367,34 +6391,34 @@
             return best;
         };
 
-        App.prototype.rayFromScreen = function (clientX, clientY)
+        /* 屏幕坐标 → 当前视图 NDC，透视 / 正交共用 */
+        App.prototype.ndcAt = function (clientX, clientY)
         {
-            var V = global.MV.math.Vec3;
             var vi = this.viewIndexAt(clientX);
             var v = this.views[vi];
-            var cam = v.camera;
             var rect = v.rect;
             var cr = this.canvas.getBoundingClientRect();
             var dpr = this.dpr || 1;
-
             var px = (clientX - cr.left) * dpr - rect.x;
             var py = (clientY - cr.top) * dpr - rect.y;
-            var ndcX = px / Math.max(rect.w, 1) * 2 - 1;
-            var ndcY = 1 - py / Math.max(rect.h, 1) * 2;
-
-            // 用相机自身的基（自由旋转会带来滚转，不能再用世界 Z 求 right/up）
-            var b = cam.basis();
-            var tanH = Math.tan(cam.fov * 0.5);
-            var aspect = rect.w / Math.max(rect.h, 1);
-
             return {
-                eye: b.eye,
                 vi: vi,
-                dir: V.normalize([
-                    b.forward[0] + b.right[0] * ndcX * tanH * aspect + b.up[0] * ndcY * tanH,
-                    b.forward[1] + b.right[1] * ndcX * tanH * aspect + b.up[1] * ndcY * tanH,
-                    b.forward[2] + b.right[2] * ndcX * tanH * aspect + b.up[2] * ndcY * tanH
-                ])
+                ndcX: px / Math.max(rect.w, 1) * 2 - 1,
+                ndcY: 1 - py / Math.max(rect.h, 1) * 2,
+                aspect: rect.w / Math.max(rect.h, 1)
+            };
+        };
+
+        App.prototype.rayFromScreen = function (clientX, clientY)
+        {
+            var q = this.ndcAt(clientX, clientY);
+            var v = this.views[q.vi];
+            var cam = v.camera;
+            var ray = cam.screenRay(q.ndcX, q.ndcY, q.aspect);
+            return {
+                eye: ray.origin,
+                vi: q.vi,
+                dir: ray.dir
             };
         };
 

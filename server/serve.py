@@ -24,7 +24,7 @@ import bridge as opt   # noqa: E402  （服务端模块统一在 server/ 下）
 PORT = int(os.environ.get('VIEWER_PORT', '8765'))
 ROOT = os.path.dirname(HERE)   # 静态资源根 = 3DViewer/
 
-"""静态资源的 MIME 必须【硬编码】，不能用 mimetypes.guess_type 直接猜。
+r"""静态资源的 MIME 必须【硬编码】，不能用 mimetypes.guess_type 直接猜。
 
 Windows 上 Python 的 mimetypes 会读注册表，而 HKEY_CLASSES_ROOT\.js 常被写成
 text/plain —— 结果是 .js 以 text/plain 返回。
@@ -149,13 +149,27 @@ class Handler(opt.Handler):
         self.wfile.write(data)
 
 
+def print_banner(url):
+    exe_ok = os.path.isfile(opt.EXE)
+    no_browser = os.environ.get('VIEWER_NOBROWSER') == '1'
+    print('=' * 60)
+    print('3DViewer local server')
+    print('  URL      : %s' % url)
+    print('  Optimize : %s' % ('ready' if exe_ok else 'NOT READY (exe not found)'))
+    print('  Data     : %s' % opt.DATA_ROOT)
+    print('  Log      : %s' % opt.LOG_PATH)
+    print('  Browser  : %s' % ('manual (VIEWER_NOBROWSER=1)' if no_browser else 'auto-open in ~0.8s'))
+    print('  Stop     : close this window')
+    print('=' * 60)
+
+
 def main():
     url = 'http://127.0.0.1:%d/index.html' % PORT
-    opt.log('==== viewer + bridge (same origin) ====')
-    opt.log('  url : %s' % url)
-    opt.log('  exe : %s  exists=%s' % (opt.EXE, os.path.isfile(opt.EXE)))
-    opt.log('  data: %s' % opt.DATA_ROOT)
-    print('Viewer + optimize bridge -> %s' % url)
+    opt.log('==== viewer + bridge (same origin) ====', console=False)
+    opt.log('  url : %s' % url, console=False)
+    opt.log('  exe : %s  exists=%s' % (opt.EXE, os.path.isfile(opt.EXE)), console=False)
+    opt.log('  data: %s' % opt.DATA_ROOT, console=False)
+    print_banner(url)
     if os.environ.get('VIEWER_NOBROWSER') != '1':
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()

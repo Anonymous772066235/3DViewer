@@ -1400,7 +1400,7 @@
         return this._pmT;
     };
 
-    Renderer.prototype.drawMesh = function (layer, mvp, viewM, color, shade, pushBack, noStat, backCol, backShade, view)
+    Renderer.prototype.drawMesh = function (layer, mvp, viewM, color, shade, noStat, backCol, backShade, view)
     {
         var gl = this.gl;
         var g = layer.gpu;
@@ -1409,14 +1409,8 @@
             return;
         }
 
-        if (pushBack)
-        {
-            // 面片整体后移，让共面的线框/顶点/边界始终压在上面（不依赖视距）
-            // factor 保持 0：斜率项在倾斜面上可能为负，会把面片反向推近而盖住线
-            gl.enable(gl.POLYGON_OFFSET_FILL);
-            gl.polygonOffset(1.5, 2.0);
-        }
-
+        /* 面片不做 polygonOffset：源几何深度必须保持原样。
+         * 共面辅助图元由各自的裁剪空间前移量解决。 */
         /* 开线框时把面片压暗一档（shaded with edges 的常规做法）。
          * 线框是固定的高亮白，面片不压暗的话白线压在亮蓝 / 亮橙面上会糊；
          * 压暗到 55%：荧光青线要"跳出来"，靠的就是面片够暗。
@@ -1501,11 +1495,6 @@
         }
         gl.bindVertexArray(null);
 
-        if (pushBack)
-        {
-            gl.disable(gl.POLYGON_OFFSET_FILL);
-        }
-
         if (!noStat)
         {
             this.stats.triangles += drawnTris;
@@ -1541,7 +1530,7 @@
                 var backCol2 = [bc2[0], bc2[1], bc2[2], alpha];
                 var backShade2 = (layer.shadeMode === 2) ? 0 : layer.shadeMode;
                 if (layer.shadeMode === 2) { backCol2 = [0, 0, 0, alpha]; }
-                this.drawMesh(layer, mvp, viewM, col, layer.shadeMode, false, false, backCol2, backShade2, view);
+                this.drawMesh(layer, mvp, viewM, col, layer.shadeMode, false, backCol2, backShade2, view);
             }
             return;
         }
@@ -1549,7 +1538,6 @@
         if (layer.showFaces)
         {
             // 正面 / 背面分两遍绘制：绕序由 GPU 判定，两面颜色各自独立
-            var pushBack = layer.showWire || layer.showVerts || layer.showBoundary;
             var bc = layer.backColorRgb || [0.42, 0.44, 0.47];
             var backCol = [bc[0], bc[1], bc[2], alpha];
             var shade = layer.shadeMode;
@@ -1567,29 +1555,23 @@
                 // 快路径：不透明图层一次绘制，正/背面由着色器按 gl_FrontFacing 选色
                 // （原先是剔除背面画一遍 + 剔除正面再画一遍，绘制量是两倍）
                 gl.disable(gl.CULL_FACE);
-                this.drawMesh(layer, mvp, viewM, col, shade, pushBack, false, backCol, backShade, view);
+                this.drawMesh(layer, mvp, viewM, col, shade, false, backCol, backShade, view);
             }
             else
             {
                 // 半透明：仍需两遍（先背面后正面），保证混合顺序
                 gl.enable(gl.CULL_FACE);
                 gl.cullFace(gl.BACK);
-                this.drawMesh(layer, mvp, viewM, col, shade, pushBack, false, null, null, view);
+                this.drawMesh(layer, mvp, viewM, col, shade, false, null, null, view);
                 gl.cullFace(gl.FRONT);
-                this.drawMesh(layer, mvp, viewM, backCol, backShade, pushBack, true, null, null, view);
+                this.drawMesh(layer, mvp, viewM, backCol, backShade, true, null, null, view);
                 gl.disable(gl.CULL_FACE);
             }
         }
         var g0 = layer.gpu;
 
-        if (layer.showWire)
-        {
-            this.drawWire(layer, mvp);            // 全量，不做密度剔除
-            if (g0 && g0.wireCount)
-            {
-                this.stats.wireLines = (this.stats.wireLines || 0) + g0.wireCount / 2;
-            }
-        }
+        /* 线框不在这里画：改为 renderFrame 末尾的 overlay 统一绘制，
+         * 保证任意角度都完整显示、不被后续图层面片覆盖。 */
         // 边界线不在这里画：由 renderFrame 在本视图末尾统一绘制（避免被面片绘制状态影响）
         if (layer.showVerts)
         {
@@ -1741,7 +1723,7 @@
         });
     };
 
-    Renderer.prototype.drawWire = function (layer, mvp)
+    Renderer.prototype.drawWire = function (layer, mvp, overlay, alpha, colorRgb)
     {
         var gl = this.gl;
         var g = layer.gpu;
@@ -1755,27 +1737,49 @@
             return;
         }
 
-        // 独立渲染线框（关面片）时关闭深度测试：显示全部边（含被遮挡部分）
-        var xray = !layer.showFaces;
+        /* overlay = true：由 renderFrame 在所有面片之后统一绘制。
+         * 深度测试保持开启：其他面片仍可遮挡线框；自身面片已用 polygonOffset(0,2)
+         * 固定后移，配合 LEQUAL 让共面线框稳定通过，且不受视角斜率影响。
+         * 关闭面片时的独立线框仍是 X-ray，显示所有边。 */
+        var xray = !overlay && !layer.showFaces;
         if (xray)
         {
             gl.disable(gl.DEPTH_TEST);
         }
+        else
+        {
+            gl.enable(gl.DEPTH_TEST);
+        }
+        if (overlay)
+        {
+            gl.depthFunc(gl.LEQUAL);
+        }
 
-        var wc = layer.wireColorRgb || [0.20, 0.62, 0.95];
+        var wc = colorRgb || layer.wireColorRgb || [0.20, 0.62, 0.95];
+        var wa = (alpha === undefined) ? 1.0 : alpha;
         gl.useProgram(this.lineP);
         gl.uniformMatrix4fv(this.lineU.uMVP, false, mvp);
         gl.uniformMatrix4fv(this.lineU.uModel, false, this.modelOf(layer));
-        gl.uniform1f(this.lineU.uDepthBias, 0.0);
-        gl.uniform4f(this.lineU.uColor, wc[0], wc[1], wc[2], 1.0);
+        /* 线框前移一个极小的裁剪空间量，抵消线与面共面时的像素级深度差。
+         * 5e-5 只占视锥深度的 0.005%，真实在前的面片仍会遮挡。 */
+        gl.uniform1f(this.lineU.uDepthBias, overlay ? 0.00005 : 0.0);
+        gl.uniform4f(this.lineU.uColor, wc[0], wc[1], wc[2], wa);
         gl.bindVertexArray(g.wireVao);
         gl.drawElements(gl.LINES, g.wireCount, gl.UNSIGNED_INT, 0);
         gl.bindVertexArray(null);
 
-        gl.enable(gl.DEPTH_TEST);
+        if (overlay)
+        {
+            gl.depthFunc(gl.LESS);
+        }
+        else if (xray)
+        {
+            gl.enable(gl.DEPTH_TEST);
+        }
 
         this.stats.draws++;
         this.stats.wireCalls++;
+        this.stats.wireLines = (this.stats.wireLines || 0) + g.wireCount / 2;
     };
 
     /* 边界边：只被一个三角形使用的边（模型开放边界 / 破洞），按需一次性计算。
@@ -1861,9 +1865,10 @@
             });
     };
 
-    Renderer.prototype.drawBoundary = function (layer, mvp)
+    Renderer.prototype.drawBoundary = function (layer, mvp, alpha)
     {
         var gl = this.gl;
+        var ba = (alpha === undefined) ? 1.0 : alpha;
         this.stats.boundaryCalls++;
         var g = layer.gpu;
         if (!g)
@@ -1886,7 +1891,7 @@
         gl.uniformMatrix4fv(this.lineU.uModel, false, this.modelOf(layer));
         // 裁剪空间前移（乘 w 等价于按视距等比前移），远近视角都稳定可见
         gl.uniform1f(this.lineU.uDepthBias, 0.0008);
-        gl.uniform4f(this.lineU.uColor, bc[0], bc[1], bc[2], 1.0);
+        gl.uniform4f(this.lineU.uColor, bc[0], bc[1], bc[2], ba);
 
         // 关键：默认 depthFunc 是 LESS，线与面片深度相等时会被判为"更远"而丢弃；
         // 改成 LEQUAL 让共面的边界线稳定通过（只放行相等或更近，不会穿透背面）
@@ -2405,14 +2410,39 @@
             gl.enable(gl.BLEND);
             this.drawList(trans, v, mvp, viewM, ctx, true);
 
+            // 线框 overlay：所有面片画完后统一绘制，保留深度测试。
+            // 面片自身已 polygonOffset(0,2) 后移，线框用 LEQUAL 通过；
+            // 其他真实在前的面片仍会遮挡线框，不变成 X-ray。
+            // 线框 / 边界叠加：透明 ghost 用与灰点一致的低 alpha，主图与实体 ghost 保持不透明
+            var ghostLineAlpha = Math.min(1, (this.ghostAlpha || 0.16) * 1.45);
+            gl.enable(gl.DEPTH_TEST);
+            gl.depthMask(false);
+            for (var wi = 0; wi < v.layers.length; wi++)
+            {
+                var wiItem = v.layers[wi];
+                var wl = wiItem.layer;
+                if (!wl || wl.kind !== 'mesh' || !wl.visible || !wl.showWire || !wl.gpu)
+                {
+                    continue;
+                }
+                var ghostTrans = wiItem.ghost && ctx.settings.ghostMode !== 1;
+                this.drawWire(wl, mvp, true,
+                    ghostTrans ? ghostLineAlpha : 1.0,
+                    ghostTrans ? (this.ghostColor || [0.62, 0.68, 0.78]) : null);
+            }
+            gl.enable(gl.DEPTH_TEST);
+
             // 边界线：本视图所有图层画完后单独一遍，避免受面片绘制状态影响
             for (var bi = 0; bi < v.layers.length; bi++)
             {
-                var bl = v.layers[bi].layer;
-                if (bl && bl.kind === 'mesh' && bl.visible && bl.showBoundary && bl.gpu)
+                var biItem = v.layers[bi];
+                var bl = biItem.layer;
+                if (!bl || bl.kind !== 'mesh' || !bl.visible || !bl.showBoundary || !bl.gpu)
                 {
-                    this.drawBoundary(bl, mvp);
+                    continue;
                 }
+                var bGhostTrans = biItem.ghost && ctx.settings.ghostMode !== 1;
+                this.drawBoundary(bl, mvp, bGhostTrans ? ghostLineAlpha : 1.0);
             }
 
             /* 拾取点不再画 3D 十字：改成与 N-N 选点同一套 DOM 标签
@@ -2454,9 +2484,9 @@
                     }
                     else
                     {
-                        // 半透明灰色轮廓，正反面同色，不显示线框与法向
+                        // 半透明灰色面片；线框 / 边界由 renderFrame 的 overlay 按 ghost alpha 统一绘制
                         var gc = this.ghostColor || [0.62, 0.68, 0.78];
-                        this.drawMesh(lay, mvp, viewM, [gc[0], gc[1], gc[2], this.ghostAlpha], 0, false, false, null, null, view);
+                        this.drawMesh(lay, mvp, viewM, [gc[0], gc[1], gc[2], this.ghostAlpha], 0, false, null, null, view);
                     }
                 }
                 else

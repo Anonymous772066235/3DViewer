@@ -85,6 +85,22 @@
             return out;
         },
 
+        ortho: function (out, left, right, bottom, top, near, far)
+        {
+            var lr = 1.0 / (right - left);
+            var bt = 1.0 / (top - bottom);
+            var nf = 1.0 / (near - far);
+
+            out[0] = 2 * lr; out[1] = 0; out[2] = 0; out[3] = 0;
+            out[4] = 0; out[5] = 2 * bt; out[6] = 0; out[7] = 0;
+            out[8] = 0; out[9] = 0; out[10] = 2 * nf; out[11] = 0;
+            out[12] = -(right + left) * lr;
+            out[13] = -(top + bottom) * bt;
+            out[14] = (far + near) * nf;
+            out[15] = 1;
+            return out;
+        },
+
         lookAt: function (out, eye, center, up)
         {
             var z = Vec3.normalize(Vec3.sub(eye, center));
@@ -188,6 +204,11 @@
             return [q[0] / l, q[1] / l, q[2] / l, q[3] / l];
         },
 
+        conjugate: function (q)
+        {
+            return [-q[0], -q[1], -q[2], q[3]];
+        },
+
         rotate: function (q, v)
         {
             var x = q[0], y = q[1], z = q[2], w = q[3];
@@ -240,6 +261,8 @@
         this.target = [0, 0, 0];
         this.distance = 500;
         this.fov = 45 * Math.PI / 180;
+        this.projection = 'ortho';             // 'perspective' | 'ortho'，默认正交便于尺寸对照
+        this.orthoScale = 250;                 // 正交半高（世界单位）
         this.minDistance = 1e-3;
         this.maxDistance = 1e9;
         this.q = Quat.identity();               // 相机本地 → 世界
@@ -315,6 +338,53 @@
         };
     };
 
+    /* 屏幕 NDC → 世界射线；正交与透视共用同一入口 */
+    OrbitCamera.prototype.screenRay = function (ndcX, ndcY, aspect)
+    {
+        var b = this.basis();
+        if (this.projection === 'ortho')
+        {
+            var h = Math.max(this.orthoScale, 1e-6);
+            var w = h * Math.max(aspect, 1e-6);
+            return {
+                origin: [
+                    b.eye[0] + b.right[0] * ndcX * w + b.up[0] * ndcY * h,
+                    b.eye[1] + b.right[1] * ndcX * w + b.up[1] * ndcY * h,
+                    b.eye[2] + b.right[2] * ndcX * w + b.up[2] * ndcY * h
+                ],
+                dir: b.forward.slice()
+            };
+        }
+        var tanY = Math.tan(this.fov * 0.5);
+        var tanX = tanY * Math.max(aspect, 1e-6);
+        return {
+            origin: b.eye.slice(),
+            dir: Vec3.normalize([
+                b.forward[0] + b.right[0] * ndcX * tanX + b.up[0] * ndcY * tanY,
+                b.forward[1] + b.right[1] * ndcX * tanX + b.up[1] * ndcY * tanY,
+                b.forward[2] + b.right[2] * ndcX * tanX + b.up[2] * ndcY * tanY
+            ])
+        };
+    };
+
+    /* 屏幕 NDC → 过 target 且垂直于视线的平面上的点（无拾取时的缩放/旋转焦点） */
+    OrbitCamera.prototype.screenFocus = function (ndcX, ndcY, aspect)
+    {
+        var ray = this.screenRay(ndcX, ndcY, aspect);
+        var b = this.basis();
+        var den = Vec3.dot(ray.dir, b.forward);
+        if (Math.abs(den) < 1e-6)
+        {
+            return this.target.slice();
+        }
+        var t = Vec3.dot(Vec3.sub(this.target, ray.origin), b.forward) / den;
+        return [
+            ray.origin[0] + ray.dir[0] * t,
+            ray.origin[1] + ray.dir[1] * t,
+            ray.origin[2] + ray.dir[2] * t
+        ];
+    };
+
     OrbitCamera.prototype.viewMatrix = function (out)
     {
         var b = this.basis();
@@ -326,6 +396,12 @@
         var near = Math.max(this.distance * 0.002, 1e-4);
         var far = this.distance * 60 + 1e6 * 0.0 + 1e5;
         far = Math.max(far, near * 1000);
+        if (this.projection === 'ortho')
+        {
+            var h = Math.max(this.orthoScale, 1e-6);
+            var w = h * Math.max(aspect, 1e-6);
+            return Mat4.ortho(out, -w, w, -h, h, near, far);
+        }
         return Mat4.perspective(out, this.fov, aspect, near, far);
     };
 
@@ -345,10 +421,32 @@
         }
     };
 
+    /* 绕任意世界点旋转：先按本地轴改朝向，再让 target 跟着绕同一 pivot 转，
+     * 这样鼠标下的点在拖动过程中始终停在原地。 */
+    OrbitCamera.prototype.orbitAround = function (dxPix, dyPix, pivot)
+    {
+        var q0 = this.q.slice();
+        this.orbit(dxPix, dyPix);
+        if (!pivot)
+        {
+            return;
+        }
+        var dq = Quat.mul(this.q, Quat.conjugate(q0));
+        var rel = Vec3.sub(this.target, pivot);
+        var rot = Quat.rotate(dq, rel);
+        this.target = [
+            pivot[0] + rot[0],
+            pivot[1] + rot[1],
+            pivot[2] + rot[2]
+        ];
+    };
+
     OrbitCamera.prototype.pan = function (dxPix, dyPix, viewportH)
     {
         var b = this.basis();
-        var wpp = 2 * this.distance * Math.tan(this.fov * 0.5) / Math.max(viewportH, 1);
+        var wpp = this.projection === 'ortho'
+            ? (2 * this.orthoScale / Math.max(viewportH, 1))
+            : (2 * this.distance * Math.tan(this.fov * 0.5) / Math.max(viewportH, 1));
         this.target[0] += (-b.right[0] * dxPix + b.up[0] * dyPix) * wpp;
         this.target[1] += (-b.right[1] * dxPix + b.up[1] * dyPix) * wpp;
         this.target[2] += (-b.right[2] * dxPix + b.up[2] * dyPix) * wpp;
@@ -356,9 +454,29 @@
 
     OrbitCamera.prototype.zoom = function (deltaPix)
     {
-        this.distance *= Math.exp(deltaPix * 0.0015);
+        var k = Math.exp(deltaPix * 0.0015);
+        if (this.projection === 'ortho')
+        {
+            this.orthoScale *= k;
+            var r = this.orthoScaleR || 1;
+            if (this.orthoScale < r * 1e-5) { this.orthoScale = r * 1e-5; }
+            if (this.orthoScale > r * 1e5) { this.orthoScale = r * 1e5; }
+            return;
+        }
+        this.distance *= k;
         if (this.distance < this.minDistance) { this.distance = this.minDistance; }
         if (this.distance > this.maxDistance) { this.distance = this.maxDistance; }
+    };
+
+    /* 朝屏幕位置缩放：缩放前后同一 NDC 对应的焦点保持不动 */
+    OrbitCamera.prototype.zoomAt = function (deltaPix, ndcX, ndcY, aspect)
+    {
+        var before = this.screenFocus(ndcX, ndcY, aspect);
+        this.zoom(deltaPix);
+        var after = this.screenFocus(ndcX, ndcY, aspect);
+        this.target[0] += before[0] - after[0];
+        this.target[1] += before[1] - after[1];
+        this.target[2] += before[2] - after[2];
     };
 
     /* 取景：按包围盒在相机「右 / 上」方向上的**投影范围**算距离。
@@ -405,6 +523,7 @@
          * 实测 800×90×210 的点云相机被推到 961，画面只占 55%×67%。
          * 精确约束后距离明显收紧，留白只剩 margin。 */
         var dist = 0;
+        var orthoHalf = 0;
         for (var i = 0; i < 8; i++)
         {
             var dx = ((i & 1) ? bbox.max[0] : bbox.min[0]) - c[0];
@@ -417,6 +536,9 @@
 
             var needV = pf + Math.abs(pu) / tanY;
             var needH = pf + Math.abs(pr) / tanX;
+
+            var oh = Math.max(Math.abs(pu), Math.abs(pr) / asp);
+            if (oh > orthoHalf) { orthoHalf = oh; }
 
             if (needV > dist) { dist = needV; }
             if (needH > dist) { dist = needH; }
@@ -457,6 +579,8 @@
         this.distance = dist;
         this.minDistance = r * 1e-4;
         this.maxDistance = r * 1e4;
+        this.orthoScaleR = r;
+        this.orthoScale = Math.max(orthoHalf * m, r * 1e-3);
     };
 
     OrbitCamera.prototype.copyFrom = function (other)
@@ -465,6 +589,9 @@
         this.distance = other.distance;
         this.q = [other.q[0], other.q[1], other.q[2], other.q[3]];
         this.fov = other.fov;
+        this.projection = other.projection || 'perspective';
+        this.orthoScale = other.orthoScale || 250;
+        this.orthoScaleR = other.orthoScaleR || 1;
         this.minDistance = other.minDistance;
         this.maxDistance = other.maxDistance;
     };

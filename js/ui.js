@@ -5618,20 +5618,18 @@
         if (!noLog) { pushLog(text, level); }
     }
 
-    /* 锁定按钮与顶栏徽标放在 #view-area 外，不进入截图。 */
+    /* 锁定后按钮直接变为「解锁」；说明文字只走原生 title，悬停才显示。 */
     function syncViewLock(locked)
     {
         var b = $('btn-lock-view');
         if (b)
         {
             b.classList.toggle('active', !!locked);
-            b.textContent = '锁定';
+            b.textContent = locked ? '解锁' : '锁定';
             b.title = locked
-                ? '视角已锁定：拾取 / 配准照常用；按 L 或点此解锁'
+                ? '视角已锁定 · L 解锁（拾取 / 配准照常可用）'
                 : '只锁定视角：拖动 / 滚轮 / 立方体 / 适应 / 回正 / 视角切换禁用，拾取 / 配准等工具照常用（快捷键 L）';
         }
-        var chip = $('view-lock-chip');
-        if (chip) { chip.classList.toggle('hidden', !locked); }
     }
 
     function setStats(fps, layerCount, triangles, points, detail)
@@ -7474,6 +7472,33 @@
         $('opt-lightfollow').checked = !!app.settings.lightFollow;
         $('opt-lightaz').value = Math.round((app.settings.lightAz || 0) * 180 / Math.PI);
         $('opt-lightel').value = Math.round((app.settings.lightEl || 0) * 180 / Math.PI);
+
+        var proj = (app.views[0] && app.views[0].camera.projection === 'ortho') ? 'ortho' : 'perspective';
+        app.settings.projection = proj;
+        $('opt-projection').value = proj;
+
+        $('opt-projection').addEventListener('change', function ()
+        {
+            var mode = this.value === 'ortho' ? 'ortho' : 'perspective';
+            app.settings.projection = mode;
+            for (var pi = 0; pi < app.views.length; pi++)
+            {
+                var pc = app.views[pi].camera;
+                var tanHalf = Math.tan(pc.fov * 0.5);
+                if (mode === 'ortho' && pc.projection !== 'ortho')
+                {
+                    pc.orthoScale = pc.distance * tanHalf;
+                    pc.orthoScaleR = pc.orthoScaleR || Math.max(pc.orthoScale, 1);
+                }
+                else if (mode === 'perspective' && pc.projection === 'ortho')
+                {
+                    pc.distance = pc.orthoScale / Math.max(tanHalf, 1e-6);
+                }
+                pc.projection = mode;
+            }
+            syncSegmented();
+            app.markDirty();
+        });
 
         $('opt-ghost').addEventListener('change', function ()
         {

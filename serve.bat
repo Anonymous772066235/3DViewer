@@ -68,6 +68,7 @@ if not defined PY (
 )
 
 set "VIEWER_PORT=%PORT%"
-echo Viewer + optimize bridge -> http://127.0.0.1:%PORT%/index.html
 %PY% "%DIR%server\serve.py"
-pause
+echo.
+echo Server stopped. Press any key to close this window...
+pause >nul

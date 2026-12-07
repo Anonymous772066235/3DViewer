@@ -125,12 +125,13 @@ def _rotate_log_if_needed():
         pass
 
 
-def log(msg):
+def log(msg, console=True):
     line = time.strftime('[%Y-%m-%d %H:%M:%S] ') + str(msg)
-    try:
-        print(line)
-    except Exception:
-        pass
+    if console:
+        try:
+            print(line)
+        except Exception:
+            pass
     try:
         _rotate_log_if_needed()
         with io.open(LOG_PATH, 'a', encoding='utf-8') as fh:
@@ -432,7 +433,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         # /health 每几秒一次，成功请求不写盘 —— 这是日志暴涨的主因
-        if ' 200 ' in msg or ' 304 ' in msg:
+        if ' 200 ' in msg or ' 304 ' in msg or msg.startswith('code '):
             return
         log('[http] ' + msg)
 

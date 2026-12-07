@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.8" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.8" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.8" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.8" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.8" />
-<link rel="stylesheet" href="css/style.css?v=1.0.5.8" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.9" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.5.9" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.5.9" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.5.9" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.5.9" />
+<link rel="stylesheet" href="css/style.css?v=1.0.5.9" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -77,7 +77,6 @@
             <button id="btn-single" title="合并为单视口（快捷键 1 / 2）">单窗</button>
             <button id="btn-fit" title="按当前数据铺满视口（快捷键 F）">适应</button>
             <button id="btn-lock-view" title="只锁定视角：拖动 / 滚轮 / 视角立方体 / 适应 / 回正 / 视角切换禁用，拾取 / 配准等工具照常用（快捷键 L）">锁定</button>
-            <span id="view-lock-chip" class="view-lock-chip hidden">视角已锁定 · L 解锁</span>
 
             <span class="sep"></span>
             <!-- 产出：截图 / 导出 -->
@@ -426,6 +425,17 @@
                         <div class="row" id="row-sync">
                             <span class="k">相机同步</span>
                             <label class="opt-chip"><span class="chip-text">左右同步</span><input type="checkbox" id="opt-sync" /></label>
+                        </div>
+                        <div class="row" id="row-projection">
+                            <span class="k">投影方式</span>
+                            <div class="segmented span-rest" data-for="opt-projection">
+                                <button type="button" data-value="perspective">透视</button>
+                                <button type="button" data-value="ortho">正交</button>
+                            </div>
+                            <select id="opt-projection" class="mirror-select">
+                                <option value="perspective">透视</option>
+                                <option value="ortho">正交</option>
+                            </select>
                         </div>
                         <div class="row">
                             <span class="k">旋转中心</span>
@@ -879,14 +889,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.5.8"></script>
-    <script src="js/algo.js?v=1.0.5.8"></script>
-    <script src="js/worker_io.js?v=1.0.5.8"></script>
-    <script src="js/render.js?v=1.0.5.8"></script>
+    <script src="js/core.js?v=1.0.5.9"></script>
+    <script src="js/algo.js?v=1.0.5.9"></script>
+    <script src="js/worker_io.js?v=1.0.5.9"></script>
+    <script src="js/render.js?v=1.0.5.9"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.5.8"></script>
-    <script src="js/ui.js?v=1.0.5.8"></script>
-    <script src="js/app.js?v=1.0.5.8"></script>
+    <script src="js/optimize.js?v=1.0.5.9"></script>
+    <script src="js/ui.js?v=1.0.5.9"></script>
+    <script src="js/app.js?v=1.0.5.9"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->
