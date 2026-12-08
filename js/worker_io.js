@@ -739,8 +739,45 @@
                      colorProp('r', 'g', 'b') ||
                      colorProp('diffuse_red', 'diffuse_green', 'diffuse_blue');
         var hasC = !!cProps;
+        /* 3DGS PLY：解析完整高斯属性（scale/rot/opacity/SH），供 GPU 协方差投影与球谐着色使用。 */
+        var dcProps = colorProp('f_dc_0', 'f_dc_1', 'f_dc_2');
+        var is3dgs = !hasC && !!dcProps && !!vNames.opacity &&
+            !!(vNames.scale_0 && vNames.scale_1 && vNames.scale_2) &&
+            !!(vNames.rot_0 && vNames.rot_1 && vNames.rot_2 && vNames.rot_3);
+        var SH_C0 = 0.28209479177387814;
+        function shColor(v)
+        {
+            var c = 0.5 + SH_C0 * v;
+            return c < 0 ? 0 : (c > 1 ? 1 : c);
+        }
+        function sigmoid(v)
+        {
+            var e = Math.exp(v);
+            return e / (1 + e);
+        }
+        var splat = null;
+        var fxSum = 0, fySum = 0, fzSum = 0, fwSum = 0;
+        if (is3dgs)
+        {
+            splat = {
+                scales: new Float32Array(totalV * 3),
+                rotations: new Float32Array(totalV * 4),
+                opacities: new Float32Array(totalV),
+                sh: new Float32Array(totalV * 48)
+            };
+        }
+        var scaleProps = is3dgs ? [vNames.scale_0, vNames.scale_1, vNames.scale_2] : null;
+        var rotProps = is3dgs ? [vNames.rot_0, vNames.rot_1, vNames.rot_2, vNames.rot_3] : null;
+        var restProps = [];
+        if (is3dgs)
+        {
+            for (var ri = 0; ri < 45; ri++)
+            {
+                restProps.push(vNames['f_rest_' + ri] || null);
+            }
+        }
         if (hasN) { normals = new Float32Array(totalV * 3); }
-        if (hasC) { colors = new Float32Array(totalV * 3); }
+        if (hasC || is3dgs) { colors = new Float32Array(totalV * 3); }
 
         var vBuf = await readSlice(file, dataStart, dataStart + totalV * stride);
         var dv = new DataView(vBuf);
@@ -784,6 +821,48 @@
                 colors[vi * 3 + 1] = normColor(g, cProps[1].type);
                 colors[vi * 3 + 2] = normColor(b, cProps[2].type);
             }
+            else if (is3dgs)
+            {
+                colors[vi * 3] = shColor(plyReadValue(dv, base + dcProps[0].off, dcProps[0].type));
+                colors[vi * 3 + 1] = shColor(plyReadValue(dv, base + dcProps[1].off, dcProps[1].type));
+                colors[vi * 3 + 2] = shColor(plyReadValue(dv, base + dcProps[2].off, dcProps[2].type));
+
+                var shBase = vi * 48;
+                var qx = plyReadValue(dv, base + rotProps[1].off, rotProps[1].type);
+                var qy = plyReadValue(dv, base + rotProps[2].off, rotProps[2].type);
+                var qz = plyReadValue(dv, base + rotProps[3].off, rotProps[3].type);
+                var qw = plyReadValue(dv, base + rotProps[0].off, rotProps[0].type);
+                var ql = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw) || 1;
+                splat.rotations[vi * 4] = qx / ql;
+                splat.rotations[vi * 4 + 1] = qy / ql;
+                splat.rotations[vi * 4 + 2] = qz / ql;
+                splat.rotations[vi * 4 + 3] = qw / ql;
+                for (var sk = 0; sk < 3; sk++)
+                {
+                    splat.scales[vi * 3 + sk] = Math.exp(
+                        plyReadValue(dv, base + scaleProps[sk].off, scaleProps[sk].type));
+                    splat.sh[shBase + sk] = plyReadValue(dv, base + dcProps[sk].off, dcProps[sk].type);
+                }
+                var maxScale = Math.max(splat.scales[vi * 3], splat.scales[vi * 3 + 1],
+                    splat.scales[vi * 3 + 2]);
+                var wgt = 1 / (1 + maxScale);
+                fxSum += x * wgt; fySum += y * wgt; fzSum += z * wgt; fwSum += wgt;
+                splat.opacities[vi] = sigmoid(
+                    plyReadValue(dv, base + vNames.opacity.off, vNames.opacity.type));
+                for (var rk = 0; rk < 45; rk++)
+                {
+                    if (restProps[rk])
+                    {
+                        splat.sh[shBase + 3 + rk] = plyReadValue(
+                            dv, base + restProps[rk].off, restProps[rk].type);
+                    }
+                }
+            }
+        }
+
+        if (is3dgs && fwSum > 0)
+        {
+            splat.focalPoint = [fxSum / fwSum, fySum / fwSum, fzSum / fwSum];
         }
 
         if (onProgress)
@@ -800,12 +879,13 @@
                 count: totalV,
                 normals: normals,
                 colors: colors,
+                splat: splat,
                 tags: null,
                 bbox: bbox,
-                format: 'PLY(binary)',
+                format: is3dgs ? 'PLY(3DGS)' : 'PLY(binary)',
                 truncated: false,
                 totalSource: totalV,
-                note: ''
+                note: is3dgs ? '完整 3DGS 高斯；GPU 协方差投影 + 球谐渲染' : ''
             };
         }
 
@@ -889,7 +969,7 @@
     async function parsePLYAscii(file, dataStart, vElem, fElem, opts, onProgress)
     {
         var maxTri = opts.maxTriangles || DEFAULT_MAX_TRIANGLES;
-        var numBuf = new Float64Array(16);
+        var numBuf = new Float64Array(64);
         var verts = new Float32Array(vElem.count * 3);
         var bbox = global.MV.math.BBox.empty();
         var vnames = vElem.props.map(function (p) { return p.name; });
@@ -905,10 +985,44 @@
                    findColor('r', 'g', 'b') ||
                    findColor('diffuse_red', 'diffuse_green', 'diffuse_blue');
         var hasC = !!cIdx;
+        var dcIdx = findColor('f_dc_0', 'f_dc_1', 'f_dc_2');
+        /* ASCII 分支与 binary 分支字段语义一致：按 f_dc/f_rest/scale/rot/opacity 解析。 */
+        var is3dgs = !hasC && !!dcIdx && vnames.indexOf('opacity') >= 0 &&
+            vnames.indexOf('scale_0') >= 0 && vnames.indexOf('scale_1') >= 0 && vnames.indexOf('scale_2') >= 0 &&
+            vnames.indexOf('rot_0') >= 0 && vnames.indexOf('rot_1') >= 0 &&
+            vnames.indexOf('rot_2') >= 0 && vnames.indexOf('rot_3') >= 0;
+        var SH_C0 = 0.28209479177387814;
+        function shColor(v)
+        {
+            var c = 0.5 + SH_C0 * v;
+            return c < 0 ? 0 : (c > 1 ? 1 : c);
+        }
+        function sigmoid(v)
+        {
+            var e = Math.exp(v);
+            return e / (1 + e);
+        }
+        var splat = null;
+        var restIdx = [];
+        var scaleIdx = null, rotIdx = null, opIdx = -1;
+        var fxSum = 0, fySum = 0, fzSum = 0, fwSum = 0;
+        if (is3dgs)
+        {
+            splat = {
+                scales: new Float32Array(vElem.count * 3),
+                rotations: new Float32Array(vElem.count * 4),
+                opacities: new Float32Array(vElem.count),
+                sh: new Float32Array(vElem.count * 48)
+            };
+            scaleIdx = [vnames.indexOf('scale_0'), vnames.indexOf('scale_1'), vnames.indexOf('scale_2')];
+            rotIdx = [vnames.indexOf('rot_0'), vnames.indexOf('rot_1'), vnames.indexOf('rot_2'), vnames.indexOf('rot_3')];
+            opIdx = vnames.indexOf('opacity');
+            for (var ari = 0; ari < 45; ari++) { restIdx.push(vnames.indexOf('f_rest_' + ari)); }
+        }
         /* uchar/char 类型的颜色分量需要 /255 */
         var cScale = cIdx ? ((vElem.props[cIdx[0]].type === 'uchar' ||
                               vElem.props[cIdx[0]].type === 'char') ? 1 / 255 : 1) : 1;
-        var colors = hasC ? new Float32Array(vElem.count * 3) : null;
+        var colors = (hasC || is3dgs) ? new Float32Array(vElem.count * 3) : null;
 
         var seen = 0;
         var inFace = 0;
@@ -947,6 +1061,35 @@
                             colors[seen * 3 + 1] = numBuf[cIdx[1]] * cScale;
                             colors[seen * 3 + 2] = numBuf[cIdx[2]] * cScale;
                         }
+                        else if (is3dgs && n > dcIdx[0] && n > dcIdx[1] && n > dcIdx[2])
+                        {
+                            colors[seen * 3] = shColor(numBuf[dcIdx[0]]);
+                            colors[seen * 3 + 1] = shColor(numBuf[dcIdx[1]]);
+                            colors[seen * 3 + 2] = shColor(numBuf[dcIdx[2]]);
+
+                            var ash = seen * 48;
+                            var aqx = numBuf[rotIdx[1]], aqy = numBuf[rotIdx[2]],
+                                aqz = numBuf[rotIdx[3]], aqw = numBuf[rotIdx[0]];
+                            var aql = Math.sqrt(aqx * aqx + aqy * aqy + aqz * aqz + aqw * aqw) || 1;
+                            splat.rotations[seen * 4] = aqx / aql;
+                            splat.rotations[seen * 4 + 1] = aqy / aql;
+                            splat.rotations[seen * 4 + 2] = aqz / aql;
+                            splat.rotations[seen * 4 + 3] = aqw / aql;
+                            for (var ask = 0; ask < 3; ask++)
+                            {
+                                splat.scales[seen * 3 + ask] = Math.exp(numBuf[scaleIdx[ask]]);
+                                splat.sh[ash + ask] = numBuf[dcIdx[ask]];
+                            }
+                            var amax = Math.max(splat.scales[seen * 3], splat.scales[seen * 3 + 1],
+                                splat.scales[seen * 3 + 2]);
+                            var aw = 1 / (1 + amax);
+                            fxSum += x * aw; fySum += y * aw; fzSum += z * aw; fwSum += aw;
+                            if (opIdx >= 0) { splat.opacities[seen] = sigmoid(numBuf[opIdx]); }
+                            for (var ark = 0; ark < 45; ark++)
+                            {
+                                if (restIdx[ark] >= 0) { splat.sh[ash + 3 + ark] = numBuf[restIdx[ark]]; }
+                            }
+                        }
                     }
                     seen++;
                 }
@@ -984,6 +1127,11 @@
             }
         }, dataStart);
 
+        if (is3dgs && fwSum > 0)
+        {
+            splat.focalPoint = [fxSum / fwSum, fySum / fwSum, fzSum / fwSum];
+        }
+
         /* face 元素在 PLY 里是**可选**的：扫描仪导出的点云通常只有 vertex。
          * 没有 face（或一个面片都没读到）就按点云返回，不能当成"0 个三角形的网格"。 */
         if (!fElem || fElem.count === 0 || tri === 0)
@@ -994,12 +1142,13 @@
                 positions: (vn === vElem.count) ? verts : verts.subarray(0, vn * 3),
                 count: vn,
                 colors: colors ? ((vn === vElem.count) ? colors : colors.subarray(0, vn * 3)) : null,
+                splat: splat,
                 tags: null,
                 bbox: bbox,
-                format: 'PLY(ascii)',
+                format: is3dgs ? 'PLY(3DGS)' : 'PLY(ascii)',
                 truncated: false,
                 totalSource: vElem.count,
-                note: ''
+                note: is3dgs ? '完整 3DGS 高斯；GPU 协方差投影 + 球谐渲染' : ''
             };
         }
 

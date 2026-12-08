@@ -1258,7 +1258,7 @@
         'wireColor', 'wireColorRgb', 'vertColor', 'vertColorRgb',
         'boundaryColor', 'boundaryColorRgb',
         'opacity', 'pointSize', 'pointColorMode', 'sfIndex', 'sfMin', 'sfMax', 'sfRamp',
-        'shadeMode', 'showFaces', 'showWire', 'showVerts', 'showBoundary', 'showNormals', 'normalLen'
+        'gs', 'shadeMode', 'showFaces', 'showWire', 'showVerts', 'showBoundary', 'showNormals', 'normalLen'
     ];
 
 
@@ -1800,6 +1800,17 @@
                 sfMin: null,
                 sfMax: null,
                 sfRamp: 0,
+                /* 3DGS 工具箱：默认不过滤，只限制超大 splat 的屏幕覆盖。 */
+                gs: {
+                    opacityMin: 0.02,
+                    scaleMin: 0,
+                    scaleMax: 0,       // 0 = 不按世界尺度过滤
+                    maxPx: 64,
+                    minPx: 0,
+                    exposure: 1,
+                    alpha: 1,
+                    shDegree: 3
+                },
                 shadeMode: 1,
                 showFaces: true,
                 showWire: false,
@@ -2370,7 +2381,7 @@
      *
      * onlyLayer：只算这一层（单图层「适应」用）。
      * 返回 0 表示拿不到顶点（交给包围盒兜底）。注视点在函数内一并修正。 */
-    App.prototype.tightFitDistance = function (vi, slots, onlyLayer)
+    App.prototype.tightFitDistance = function (vi, slots, onlyLayer, centerOverride)
     {
         var v = this.views[vi];
         if (!v || !v.camera) { return 0; }
@@ -2467,19 +2478,22 @@
         }
 
         /* 第一遍：求范围 → 注视点挪到范围中心 */
-        var c0 = cam.target;
+        var c0 = centerOverride || cam.target;
         var a = measure(c0, false);
         if (!a.n) { return 0; }
 
-        var midR = (a.r0 + a.r1) / 2;
-        var midU = (a.u0 + a.u1) / 2;
-        var midF = (a.f0 + a.f1) / 2;
+        if (!centerOverride)
+        {
+            var midR = (a.r0 + a.r1) / 2;
+            var midU = (a.u0 + a.u1) / 2;
+            var midF = (a.f0 + a.f1) / 2;
 
-        cam.target = [
-            c0[0] + R[0] * midR + U[0] * midU + F[0] * midF,
-            c0[1] + R[1] * midR + U[1] * midU + F[1] * midF,
-            c0[2] + R[2] * midR + U[2] * midU + F[2] * midF
-        ];
+            cam.target = [
+                c0[0] + R[0] * midR + U[0] * midU + F[0] * midF,
+                c0[1] + R[1] * midR + U[1] * midU + F[1] * midF,
+                c0[2] + R[2] * midR + U[2] * midU + F[2] * midF
+            ];
+        }
 
         /* 第二遍：按新注视点求距离。
          * 乘 1.10：采样按步长取点，端部的极值点可能整段跳过 ——
@@ -2520,7 +2534,19 @@
 
             /* 包围盒只用来定「注视点 + min/max 距离」；真正的距离按实际顶点算，
              * 否则弧形/细长模型的空角会把画面撑开一大圈空白。 */
-            var tight = this.tightFitDistance(vi, useSlots, null);
+            /* 3DGS：背景大 splat 会把 bbox 撑很大，注视点改用按尺度加权的高斯焦点。 */
+            var gsFocal = null;
+            for (var gl = 0; gl < this.layers.length; gl++)
+            {
+                var gL = this.layers[gl];
+                if (!gL.visible || !gL.data || !gL.data.splat || !gL.data.splat.focalPoint) { continue; }
+                if (useSlots && !useSlots[gL.slot]) { continue; }
+                gsFocal = gL.data.splat.focalPoint.slice();
+                break;
+            }
+            if (gsFocal) { v.camera.target = gsFocal.slice(); }
+
+            var tight = this.tightFitDistance(vi, useSlots, null, gsFocal);
             if (tight > 0)
             {
                 /* 距离已在函数内按目标占比收敛，这里不再叠边距 */
@@ -3808,6 +3834,15 @@
                         else if (step.op === 'fit')
                         {
                             self.fitAll();
+                            self.markDirty();
+                        }
+                        else if (step.op === 'camera')
+                        {
+                            var cam = self.views[0].camera;
+                            if (typeof step.yaw === 'number') { cam.yaw = step.yaw * Math.PI / 180; }
+                            if (typeof step.pitch === 'number') { cam.pitch = step.pitch * Math.PI / 180; }
+                            if (typeof step.distance === 'number') { cam.distance = step.distance; }
+                            if (step.target && step.target.length === 3) { cam.target = step.target.slice(); }
                             self.markDirty();
                         }
                         else if (step.op === 'wait')
@@ -6267,7 +6302,8 @@
                 var l = app.layers[i];
                 if (!l.gpu) { continue; }
                 var n = l.kind === 'mesh' ? (l.gpu.triCount || 0) : (l.gpu.count || 0);
-                parts.push(l.id + ':' + l.kind + ':' + n);
+                var typ = (l.data && l.data.splat) ? 'gsplat' : l.kind;
+                parts.push(l.id + ':' + typ + ':' + n);
             }
             return parts.join('|');
         }
@@ -6296,17 +6332,40 @@
                 {
                     sc.positions = copy ? new Float32Array(d.positions) : d.positions;
                     sc.count = l.gpu.count || 0;
+                    sc.format = d.format || null;
                     sc.normals = d.normals ? (copy ? new Float32Array(d.normals) : d.normals) : null;
                     sc.tags = d.tags ? (copy ? d.tags.slice() : d.tags) : null;
+                    sc.colors = d.colors ? (copy ? new Float32Array(d.colors) : d.colors) : null;
                     sc.scalars = d.scalars ? d.scalars.map(function (s)
                     {
                         return { name: s.name,
                             values: s.values ? (copy ? new Float32Array(s.values) : s.values) : null };
                     }) : null;
+                    if (d.splat)
+                    {
+                        var sp = d.splat;
+                        sc.splat = {
+                            scales: copy ? new Float32Array(sp.scales) : sp.scales,
+                            rotations: copy ? new Float32Array(sp.rotations) : sp.rotations,
+                            opacities: copy ? new Float32Array(sp.opacities) : sp.opacities,
+                            sh: copy ? new Float32Array(sp.sh) : sp.sh
+                        };
+                    }
                     if (copy)
                     {
                         if (sc.positions && sc.positions.buffer) { transfers.push(sc.positions.buffer); }
                         if (sc.normals && sc.normals.buffer) { transfers.push(sc.normals.buffer); }
+                        if (sc.colors && sc.colors.buffer) { transfers.push(sc.colors.buffer); }
+                        if (sc.splat)
+                        {
+                            ['scales', 'rotations', 'opacities', 'sh'].forEach(function (key)
+                            {
+                                if (sc.splat[key] && sc.splat[key].buffer)
+                                {
+                                    transfers.push(sc.splat[key].buffer);
+                                }
+                            });
+                        }
                         if (sc.scalars)
                         {
                             for (var si = 0; si < sc.scalars.length; si++)

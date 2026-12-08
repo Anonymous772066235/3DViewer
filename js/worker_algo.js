@@ -292,6 +292,14 @@ self.onmessage = function (ev)
                 if (part.normals && part.normals.buffer) { transfers.push(part.normals.buffer); }
                 if (part.tags && part.tags.buffer) { transfers.push(part.tags.buffer); }
                 if (part.colors && part.colors.buffer) { transfers.push(part.colors.buffer); }
+                if (part.splat)
+                {
+                    ['scales', 'rotations', 'opacities', 'sh'].forEach(function (key)
+                    {
+                        var arr = part.splat[key];
+                        if (arr && arr.buffer) { transfers.push(arr.buffer); }
+                    });
+                }
                 if (part.scalars)
                 {
                     part.scalars.forEach(function (s)

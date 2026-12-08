@@ -9,12 +9,12 @@
 <title>3D Viewer</title>
 <!-- 图标：SVG 优先（矢量、跟随系统深/浅色），ICO 兜底。
      缓存戳跟随版本号，避免浏览器长期用旧图标。 -->
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.0" media="(prefers-color-scheme: dark)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.6.0" media="(prefers-color-scheme: light)" />
-<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.0" />
-<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.6.0" sizes="16x16 32x32 48x48" />
-<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.6.0" />
-<link rel="stylesheet" href="css/style.css?v=1.0.6.0" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.1" media="(prefers-color-scheme: dark)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-light.svg?v=1.0.6.1" media="(prefers-color-scheme: light)" />
+<link rel="icon" type="image/svg+xml" href="assets/icons/app-icon-dark.svg?v=1.0.6.1" />
+<link rel="shortcut icon" href="assets/icons/favicon.ico?v=1.0.6.1" sizes="16x16 32x32 48x48" />
+<link rel="apple-touch-icon" href="assets/icons/app-icon-dark-256.png?v=1.0.6.1" />
+<link rel="stylesheet" href="css/style.css?v=1.0.6.1" />
 <script>
 /* 主题必须在**首帧之前**生效。
  *
@@ -114,7 +114,8 @@
                     <!-- ===== 三维编辑 END ===== -->
                     <button id="btn-merge" title="把多选的同类图层合并为一个数据对象（源层隐藏）">合并</button>
                     <div class="menu-sep"></div>
-                    <button id="btn-views" title="命名视角：切换 / 新增（新增快捷键 Shift+V）">视角 ▸</button>
+                    <button id="btn-gs-tools" title="3DGS 去背景 / 清伪影 / 显示参数">3DGS</button>
+                    <button id="btn-views" title="命名视角：切换 / 新增（新增快捷键 Shift+V）">视角</button>
                 </div>
             </div>
             <!-- 视角清单：独立浮层，避免作为 tools-menu 子元素时被父级 click 关掉 -->
@@ -123,6 +124,65 @@
                 <div id="views-list"></div>
                 <div class="menu-sep"></div>
                 <button id="btn-view-add" class="has-kbd" title="把当前视角存入清单（快捷键 Shift+V）"><span class="menu-text">＋ 新增当前视角</span><span class="kbd">Shift+V</span></button>
+            </div>
+            <!-- 3DGS 工具箱：独立浮层，避免作为 tools-menu 子元素时被父级 click 关掉 -->
+            <div id="gs-tools-menu" class="menu hidden">
+                <div class="menu-label" id="gs-tools-target">
+                    <span id="gs-tools-target-text">未选中 3DGS 图层</span>
+                    <button id="gs-tools-close" class="menu-close" title="关闭 3DGS 工具箱">×</button>
+                </div>
+                <div class="prop-row">
+                    <label>预设</label>
+                    <div class="gs-presets span-rest">
+                        <button id="p-gs-bg" class="mini" title="按不透明度与尺度过滤背景">去背景</button>
+                        <button id="p-gs-clean" class="mini" title="同时过滤背景与大 splat 伪影">清伪影</button>
+                        <button id="p-gs-reset" class="mini" title="恢复默认 3DGS 参数">重置</button>
+                    </div>
+                </div>
+                <div class="prop-row">
+                    <label>α 下限</label>
+                    <span class="pane-hint" title="丢弃低透明度高斯">0–1</span>
+                    <input type="number" id="p-gs-opacitymin" min="0" max="1" step="0.01" />
+                </div>
+                <div class="prop-row">
+                    <label>尺度上限</label>
+                    <span class="pane-hint" title="0=不过滤；按 exp(scale) 的世界尺度">0=关闭</span>
+                    <input type="number" id="p-gs-scalemax" min="0" max="1000" step="0.1" />
+                </div>
+                <div class="prop-row">
+                    <label>尺度下限</label>
+                    <span class="pane-hint" title="过滤极小的漂浮高斯">0–10</span>
+                    <input type="number" id="p-gs-scalemin" min="0" max="10" step="0.01" />
+                </div>
+                <div class="prop-row">
+                    <label>最小像素</label>
+                    <span class="pane-hint" title="屏幕足迹过小的 splat 直接剔除">0–8</span>
+                    <input type="number" id="p-gs-minpx" min="0" max="8" step="0.1" />
+                </div>
+                <div class="prop-row">
+                    <label>最大像素</label>
+                    <span class="pane-hint" title="限制单个 splat 的屏幕覆盖，减少 overdraw">2–512</span>
+                    <input type="number" id="p-gs-maxpx" min="2" max="512" step="2" />
+                </div>
+                <div class="prop-row">
+                    <label>曝光</label>
+                    <span class="pane-hint" title="球谐颜色乘数">0.2–3</span>
+                    <input type="number" id="p-gs-exposure" min="0.2" max="3" step="0.05" />
+                </div>
+                <div class="prop-row">
+                    <label>强度</label>
+                    <span class="pane-hint" title="全局 alpha 乘数">0–2</span>
+                    <input type="number" id="p-gs-alpha" min="0" max="2" step="0.05" />
+                </div>
+                <div class="prop-row">
+                    <label>SH 阶数</label>
+                    <select id="p-gs-sh">
+                        <option value="0">0 · 仅 DC</option>
+                        <option value="1">1 · 一阶</option>
+                        <option value="2">2 · 二阶</option>
+                        <option value="3">3 · 三阶</option>
+                    </select>
+                </div>
             </div>
             <!-- ===== 工具菜单 END ===== -->
             <div id="plugin-menu-wrap" class="menu-wrap">
@@ -889,14 +949,14 @@
 </div>
 
 <!-- ?v= 变更时强制刷新缓存 -->
-    <script src="js/core.js?v=1.0.6.0"></script>
-    <script src="js/algo.js?v=1.0.6.0"></script>
-    <script src="js/worker_io.js?v=1.0.6.0"></script>
-    <script src="js/render.js?v=1.0.6.0"></script>
+    <script src="js/core.js?v=1.0.6.1"></script>
+    <script src="js/algo.js?v=1.0.6.1"></script>
+    <script src="js/worker_io.js?v=1.0.6.1"></script>
+    <script src="js/render.js?v=1.0.6.1"></script>
     <!-- 插件：注释掉哪一行就关闭哪个插件（主程序不受影响） -->
-    <script src="js/optimize.js?v=1.0.6.0"></script>
-    <script src="js/ui.js?v=1.0.6.0"></script>
-    <script src="js/app.js?v=1.0.6.0"></script>
+    <script src="js/optimize.js?v=1.0.6.1"></script>
+    <script src="js/ui.js?v=1.0.6.1"></script>
+    <script src="js/app.js?v=1.0.6.1"></script>
 <!-- ===== 本地扩展 BEGIN（注释掉即关闭） ===== -->
 <!-- ===== 三维编辑 BEGIN ===== -->
 <!-- ===== 三维编辑 END ===== -->

@@ -520,6 +520,49 @@
             }
             out.colors = col;
         }
+        /* 3DGS：按选中点索引保留全部高斯属性，裁剪结果仍是 3DGS 而不是普通点云。 */
+        if (d.splat)
+        {
+            var sp = d.splat;
+            var gs = {
+                scales: new Float32Array(n * 3),
+                rotations: new Float32Array(n * 4),
+                opacities: new Float32Array(n),
+                sh: new Float32Array(n * 48)
+            };
+            var gx = 0, gy = 0, gz = 0, gw = 0;
+            for (var gi = 0; gi < n; gi++)
+            {
+                var srcI = indices[gi];
+                if (sp.scales)
+                {
+                    gs.scales[gi * 3] = sp.scales[srcI * 3];
+                    gs.scales[gi * 3 + 1] = sp.scales[srcI * 3 + 1];
+                    gs.scales[gi * 3 + 2] = sp.scales[srcI * 3 + 2];
+                }
+                if (sp.rotations)
+                {
+                    gs.rotations[gi * 4] = sp.rotations[srcI * 4];
+                    gs.rotations[gi * 4 + 1] = sp.rotations[srcI * 4 + 1];
+                    gs.rotations[gi * 4 + 2] = sp.rotations[srcI * 4 + 2];
+                    gs.rotations[gi * 4 + 3] = sp.rotations[srcI * 4 + 3];
+                }
+                if (sp.opacities) { gs.opacities[gi] = sp.opacities[srcI]; }
+                if (sp.sh)
+                {
+                    gs.sh.set(sp.sh.subarray(srcI * 48, srcI * 48 + 48), gi * 48);
+                }
+                var ms = Math.max(gs.scales[gi * 3], gs.scales[gi * 3 + 1], gs.scales[gi * 3 + 2]);
+                var wt = 1 / (1 + ms);
+                gx += p[gi * 3] * wt;
+                gy += p[gi * 3 + 1] * wt;
+                gz += p[gi * 3 + 2] * wt;
+                gw += wt;
+            }
+            if (gw > 0) { gs.focalPoint = [gx / gw, gy / gw, gz / gw]; }
+            out.splat = gs;
+            out.format = d.format || 'PLY(3DGS)';
+        }
         if (d.scalars)
         {
             out.scalars = [];

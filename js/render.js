@@ -227,6 +227,191 @@
         '}'
     ].join('\n');
 
+    /* ---------------- 3D Gaussian Splatting ----------------
+     * VS: 读取 splat 纹理 → 协方差投影 / 椭圆轴 / 球谐颜色 → 实例化 quad
+     * FS: normExp 高斯衰减 → 预乘 alpha 输出
+     */
+    var SPLAT_VS = [
+        '#version 300 es',
+        'precision highp float;',
+        'precision highp int;',
+        'in int aIndex;',
+        'in vec2 aCorner;',
+        'uniform mat4 uView;',
+        'uniform mat4 uProj;',
+        'uniform mat4 uModel;',
+        'uniform vec2 uViewport;',
+        'uniform float uOpacityMin;',
+        'uniform float uScaleMin;',
+        'uniform float uScaleMax;',
+        'uniform float uMinPx;',
+        'uniform float uMaxSplatPx;',
+        'uniform float uExposure;',
+        'uniform int uSHDegree;',
+        'uniform vec3 uCamPos;',
+        'uniform int uTexWidth;',
+        'uniform sampler2D uPosTex;',
+        'uniform sampler2D uScaleTex;',
+        'uniform sampler2D uRotTex;',
+        'uniform sampler2D uSHTex;',
+        'out vec2 vQuad;',
+        'out vec3 vColor;',
+        'out float vAlpha;',
+        'const float SH_C0 = 0.28209479177387814;',
+        'const float SH_C1 = 0.4886025119029199;',
+        'const float C2_0 = 1.0925484305920792;',
+        'const float C2_1 = -1.0925484305920792;',
+        'const float C2_2 = 0.31539156525252005;',
+        'const float C2_4 = 0.5462742152960396;',
+        'const float C3_0 = -0.5900435899266435;',
+        'const float C3_1 = 2.890611442640554;',
+        'const float C3_2 = -0.4570457994644658;',
+        'const float C3_3 = 0.3731763325901154;',
+        'const float C3_5 = 1.445305721320277;',
+        'const float C3_6 = -0.5900435899266435;',
+        'vec4 fetch1(sampler2D tex, int p)',
+        '{',
+        '    return texelFetch(tex, ivec2(p % uTexWidth, p / uTexWidth), 0);',
+        '}',
+        'float shCoeff(int id, int k, int ch)',
+        '{',
+        '    int linear = id * 48 + (k == 0 ? 0 : 3 * k) + ch;',
+        '    int p = linear / 4;',
+        '    vec4 v = fetch1(uSHTex, p);',
+        '    int c = linear % 4;',
+        '    if (c == 0) { return v.x; }',
+        '    if (c == 1) { return v.y; }',
+        '    if (c == 2) { return v.z; }',
+        '    return v.w;',
+        '}',
+        'mat3 quatMat(vec4 q)',
+        '{',
+        '    float x=q.x, y=q.y, z=q.z, w=q.w;',
+        '    return mat3(',
+        '        1.0-2.0*(y*y+z*z), 2.0*(x*y+w*z), 2.0*(x*z-w*y),',
+        '        2.0*(x*y-w*z), 1.0-2.0*(x*x+z*z), 2.0*(y*z+w*x),',
+        '        2.0*(x*z+w*y), 2.0*(y*z-w*x), 1.0-2.0*(x*x+y*y));',
+        '}',
+        'void main()',
+        '{',
+        '    int id = aIndex;',
+        '    vec4 pd = fetch1(uPosTex, id);',
+        '    vec3 pos = pd.xyz;',
+        '    vec3 scale = fetch1(uScaleTex, id).xyz;',
+        '    vec4 q = fetch1(uRotTex, id);',
+        '    float maxScale = max(scale.x, max(scale.y, scale.z));',
+        '    if (pd.w < uOpacityMin || maxScale < uScaleMin ||',
+        '        (uScaleMax > 0.0 && maxScale > uScaleMax))',
+        '    {',
+        '        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);',
+        '        vQuad = vec2(2.0); vColor = vec3(0.0); vAlpha = 0.0;',
+        '        return;',
+        '    }',
+        '    mat3 A = mat3(uView * uModel) * quatMat(q) *',
+        '        mat3(scale.x,0.0,0.0, 0.0,scale.y,0.0, 0.0,0.0,scale.z);',
+        '    vec4 vp = uView * uModel * vec4(pos, 1.0);',
+        '    if (vp.z > -0.05)',
+        '    {',
+        '        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);',
+        '        vQuad = vec2(2.0); vColor = vec3(0.0); vAlpha = 0.0;',
+        '        return;',
+        '    }',
+        '    mat3 cov = A * transpose(A);',
+        '    float fx = uViewport.x * uProj[0][0];',
+        '    float fy = uViewport.y * uProj[1][1];',
+        '    mat3 J;',
+        '    if (abs(uProj[2][3]) < 0.5)',
+        '    {',
+        '        J = mat3(fx, 0.0, 0.0, 0.0, fy, 0.0, 0.0, 0.0, 0.0);',
+        '    }',
+        '    else',
+        '    {',
+        '        vec2 J1 = vec2(fx, fy) / vp.z;',
+        '        vec2 J2 = -J1 / vp.z * vp.xy;',
+        '        J = mat3(J1.x, 0.0, J2.x, 0.0, J1.y, J2.y, 0.0, 0.0, 0.0);',
+        '    }',
+        '    mat3 cov2 = J * cov * transpose(J);',
+        '    float a = cov2[0][0] + 1.2;',
+        '    float b = cov2[0][1];',
+        '    float d = cov2[1][1] + 1.2;',
+        '    float mid = 0.5 * (a + d);',
+        '    float rad = sqrt(max(0.0, 0.25*(a-d)*(a-d) + b*b));',
+        '    float lambda1 = max(mid + rad, 0.1);',
+        '    float lambda2 = max(mid - rad, 0.1);',
+        '    float vmin = min(uMaxSplatPx, min(uViewport.x, uViewport.y));',
+        '    float e1 = 2.0 * min(sqrt(2.0 * lambda1), vmin);',
+        '    float e2 = 2.0 * min(sqrt(2.0 * lambda2), vmin);',
+        '    if (max(e1, e2) < uMinPx)',
+        '    {',
+        '        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);',
+        '        vQuad = vec2(2.0); vColor = vec3(0.0); vAlpha = 0.0;',
+        '        return;',
+        '    }',
+        '    vec2 axis = abs(b) > 1e-6 ? normalize(vec2(b, lambda1 - a)) : vec2(1.0, 0.0);',
+        '    vec2 perp = vec2(-axis.y, axis.x);',
+        '    gl_Position = uProj * vp;',
+        '    vec2 offset = (aCorner.x * axis * e1 + aCorner.y * perp * e2) *',
+        '        gl_Position.w / uViewport;',
+        '    gl_Position.xy += offset;',
+
+        '    vec3 wp = (uModel * vec4(pos, 1.0)).xyz;',
+        '    vec3 dir = normalize(wp - uCamPos);',
+        '    float x = dir.x, y = dir.y, z = dir.z;',
+        '    float x2=x*x, y2=y*y, z2=z*z, xy=x*y, yz=y*z, xz=x*z;',
+        '    vec3 c = vec3(0.5 + SH_C0 * shCoeff(id, 0, 0),',
+        '                  0.5 + SH_C0 * shCoeff(id, 0, 1),',
+        '                  0.5 + SH_C0 * shCoeff(id, 0, 2));',
+        '    if (uSHDegree >= 1)',
+        '    {',
+        '        c += SH_C1 * (-y) * vec3(shCoeff(id,1,0), shCoeff(id,1,1), shCoeff(id,1,2));',
+        '        c += SH_C1 * z * vec3(shCoeff(id,2,0), shCoeff(id,2,1), shCoeff(id,2,2));',
+        '        c += SH_C1 * (-x) * vec3(shCoeff(id,3,0), shCoeff(id,3,1), shCoeff(id,3,2));',
+        '    }',
+        '    if (uSHDegree >= 2)',
+        '    {',
+        '        c += C2_0 * xy * vec3(shCoeff(id,4,0), shCoeff(id,4,1), shCoeff(id,4,2));',
+        '        c += C2_1 * yz * vec3(shCoeff(id,5,0), shCoeff(id,5,1), shCoeff(id,5,2));',
+        '        c += C2_2 * (3.0*z2-1.0) * vec3(shCoeff(id,6,0), shCoeff(id,6,1), shCoeff(id,6,2));',
+        '        c += C2_1 * xz * vec3(shCoeff(id,7,0), shCoeff(id,7,1), shCoeff(id,7,2));',
+        '        c += C2_4 * (x2-y2) * vec3(shCoeff(id,8,0), shCoeff(id,8,1), shCoeff(id,8,2));',
+        '    }',
+        '    if (uSHDegree >= 3)',
+        '    {',
+        '        c += C3_0 * y*(3.0*x2-y2) * vec3(shCoeff(id,9,0), shCoeff(id,9,1), shCoeff(id,9,2));',
+        '        c += C3_1 * xy*z * vec3(shCoeff(id,10,0), shCoeff(id,10,1), shCoeff(id,10,2));',
+        '        c += C3_2 * y*(4.0*z2-x2-y2) * vec3(shCoeff(id,11,0), shCoeff(id,11,1), shCoeff(id,11,2));',
+        '        c += C3_3 * z*(2.0*z2-3.0*x2-3.0*y2) * vec3(shCoeff(id,12,0), shCoeff(id,12,1), shCoeff(id,12,2));',
+        '        c += C3_2 * x*(4.0*z2-x2-y2) * vec3(shCoeff(id,13,0), shCoeff(id,13,1), shCoeff(id,13,2));',
+        '        c += C3_5 * z*(x2-y2) * vec3(shCoeff(id,14,0), shCoeff(id,14,1), shCoeff(id,14,2));',
+        '        c += C3_6 * x*(x2-3.0*y2) * vec3(shCoeff(id,15,0), shCoeff(id,15,1), shCoeff(id,15,2));',
+        '    }',
+        '    c *= uExposure;',
+        '    vColor = clamp(c, 0.0, 1.0);',
+        '    vAlpha = pd.w;',
+        '    vQuad = aCorner;',
+        '}'
+    ].join('\n');
+
+    var SPLAT_FS = [
+        '#version 300 es',
+        'precision highp float;',
+        'in vec2 vQuad;',
+        'in vec3 vColor;',
+        'in float vAlpha;',
+        'uniform float uGlobalAlpha;',
+        'out vec4 fragColor;',
+        'const float EXP4 = 0.01831563888873418;',
+        'const float INV_EXP4 = 1.0 / (1.0 - EXP4);',
+        'void main()',
+        '{',
+        '    float A = dot(vQuad, vQuad);',
+        '    if (A > 1.0) { discard; }',
+        '    float a = vAlpha * ((exp(-4.0 * A) - EXP4) * INV_EXP4) * uGlobalAlpha;',
+        '    if (a < 0.003) { discard; }',
+        '    fragColor = vec4(vColor * a, a);',
+        '}'
+    ].join('\n');
+
     var LINE_VS = [
         '#version 300 es',
         'precision highp float;',
@@ -632,6 +817,102 @@
         return { verts: verts.subarray(0, n * 3), idx: idx, vcount: n };
     }
 
+    /* 3DGS 排序 Worker：按相机前方 + α/尺度过滤生成 far→near 索引；只上传索引，不重排 GPU 数据。 */
+    function gsplatSortWorker(self)
+    {
+        var centers = null, opacities = null, scales = null, order = null, depths = null;
+        var buckets = 1024;
+        var counts = new Uint32Array(1025);
+        var offsets = new Uint32Array(1025);
+
+        self.onmessage = function (e)
+        {
+            var d = e.data;
+            if (d.init)
+            {
+                centers = new Float32Array(d.centers);
+                opacities = d.opacities ? new Float32Array(d.opacities) : null;
+                scales = d.scales ? new Float32Array(d.scales) : null;
+                order = new Int32Array(d.order);
+                depths = new Float32Array(centers.length / 3);
+                return;
+            }
+            if (d.recycle)
+            {
+                order = new Int32Array(d.order);
+                return;
+            }
+            if (!d.camera || !centers || !order) { return; }
+
+            var dir = d.dir, cam = d.cam;
+            var f = d.filter || {};
+            var omin = f.opacityMin || 0;
+            var smin = f.scaleMin || 0;
+            var smax = f.scaleMax || 0;
+            function keep(i)
+            {
+                if (opacities && opacities[i] < omin) { return false; }
+                if (scales)
+                {
+                    var m = Math.max(scales[i * 3], scales[i * 3 + 1], scales[i * 3 + 2]);
+                    if (m < smin || (smax > 0 && m > smax)) { return false; }
+                }
+                return true;
+            }
+            var n = depths.length;
+            var mn = Infinity, mx = -Infinity;
+            var i;
+            for (i = 0; i < n; i++)
+            {
+                if (!keep(i)) { depths[i] = 0; continue; }
+                var dep = centers[i * 3] * dir[0] + centers[i * 3 + 1] * dir[1] +
+                    centers[i * 3 + 2] * dir[2];
+                depths[i] = dep;
+                if (dep < mn) { mn = dep; }
+                if (dep > mx) { mx = dep; }
+            }
+            if (!isFinite(mn))
+            {
+                self.postMessage({ order: new Int32Array(0).buffer, count: 0 }, []);
+                return;
+            }
+            var span = Math.max(mx - mn, 1e-6);
+            counts.fill(0);
+            var count = 0;
+            for (i = 0; i < n; i++)
+            {
+                if (!keep(i)) { continue; }
+                var px = centers[i * 3] - cam[0];
+                var py = centers[i * 3 + 1] - cam[1];
+                var pz = centers[i * 3 + 2] - cam[2];
+                if (px * dir[0] + py * dir[1] + pz * dir[2] <= 0) { continue; }
+                var key = Math.min(buckets - 1,
+                    Math.floor((depths[i] - mn) / span * (buckets - 1)));
+                counts[key]++;
+                count++;
+            }
+            var acc = 0;
+            for (i = buckets - 1; i >= 0; i--)
+            {
+                offsets[i] = acc;           // 大 depth 的桶排前面
+                acc += counts[i];
+            }
+            for (i = 0; i < n; i++)
+            {
+                if (!keep(i)) { continue; }
+                var qx = centers[i * 3] - cam[0];
+                var qy = centers[i * 3 + 1] - cam[1];
+                var qz = centers[i * 3 + 2] - cam[2];
+                if (qx * dir[0] + qy * dir[1] + qz * dir[2] <= 0) { continue; }
+                var kk = Math.min(buckets - 1,
+                    Math.floor((depths[i] - mn) / span * (buckets - 1)));
+                order[offsets[kk]++] = i;   // far → near
+            }
+            self.postMessage({ order: order.buffer, count: count }, [order.buffer]);
+            order = null;
+        };
+    }
+
     function Renderer(canvas)
     {
 
@@ -698,11 +979,13 @@
 
         var meshP = program(gl, MESH_VS, MESH_FS);
         var pointP = program(gl, POINT_VS, POINT_FS);
+        var splatP = program(gl, SPLAT_VS, SPLAT_FS);
         var lineP = program(gl, LINE_VS, LINE_FS);
         var normalP = program(gl, NORMAL_VS, NORMAL_FS);
 
         this.meshP = meshP;
         this.pointP = pointP;
+        this.splatP = splatP;
         this.lineP = lineP;
         this.normalP = normalP;
 
@@ -717,6 +1000,10 @@
             col: gl.getAttribLocation(pointP, 'aCol'),
             sf: gl.getAttribLocation(pointP, 'aSF')
         };
+        this.splatA = {
+            index: gl.getAttribLocation(splatP, 'aIndex'),
+            corner: gl.getAttribLocation(splatP, 'aCorner')
+        };
         this.lineA = { pos: gl.getAttribLocation(lineP, 'aPos') };
 
 
@@ -725,6 +1012,9 @@
         this.pointU = uniforms(gl, pointP, ['uMVP', 'uView', 'uModel', 'uPointSize', 'uDepthBias', 'uColorMode',
             'uColor', 'uZMin', 'uZMax', 'uSFMin', 'uSFMax', 'uSCMin', 'uSCMax', 'uOutMode',
                             'uRamp', 'uAlpha', 'uRound']);
+        this.splatU = uniforms(gl, splatP, ['uView', 'uProj', 'uModel', 'uViewport', 'uCamPos',
+            'uOpacityMin', 'uScaleMin', 'uScaleMax', 'uMinPx', 'uMaxSplatPx', 'uExposure',
+            'uSHDegree', 'uTexWidth', 'uPosTex', 'uScaleTex', 'uRotTex', 'uSHTex', 'uGlobalAlpha']);
         this.lineU = uniforms(gl, lineP, ['uMVP', 'uModel', 'uColor', 'uDepthBias']);
         this.normalU = uniforms(gl, normalP, ['uMVP', 'uModel', 'uDepthBias', 'uAlpha']);
 
@@ -880,10 +1170,11 @@
                 useVertexColor: useVC,
                 indexBuffer: ib,
                 lodLevels: lodLevels,
-                srcIndex: ix.idx,          // CPU 侧保留，供线框生成边索引
-                // 唯一顶点集：优先用 createLayer 时算好的，避免重复遍历
-                uniqVerts: (d.uniqVerts && d.uniqVerts.length) ? d.uniqVerts
-                    : (doWeld ? ix.verts : null),
+                srcIndex: ix.idx,          // CPU 侧保留，供线框 / 边界生成边索引
+                /* 拓扑必须指向 GPU posBuffer 的同一份顶点表。
+                 * 裁剪结果在非 STL 格式下可能仍走 soup 上传，此时 d.uniqVerts 是
+                 * createLayer 生成的焊接表，绝不能拿它生成边索引，否则线框全错。 */
+                uniqVerts: ix.verts,
                 indexed: true,
                 vertCount: ix.vcount,
                 triCount: d.count,
@@ -893,6 +1184,120 @@
                 normalCount: 0
             };
             this.schedulePrewire(layer);           // 网格：空闲时用 Worker 预建拓扑
+        }
+        /* 3DGS 上传：pos+opacity / scale / rot / SH 四张 RGBA32F 纹理，
+         * 加一个实例索引 buffer（Worker 排序结果）和一个 quad 角点 buffer。 */
+        else if (d.splat)
+        {
+            var R = this;
+            var W = 1024;
+            function splatTex(src, per)
+            {
+                var need = Math.max(1, per);
+                var h = Math.max(1, Math.ceil(need / W));
+                var padded = new Float32Array(W * h * 4);
+                padded.set(src);
+                var tex = gl.createTexture();
+                gl.bindTexture(gl.TEXTURE_2D, tex);
+                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, W, h, 0, gl.RGBA, gl.FLOAT, padded);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+                return tex;
+            }
+
+            var pos4 = new Float32Array(d.count * 4);
+            var scale4 = new Float32Array(d.count * 4);
+            for (var si = 0; si < d.count; si++)
+            {
+                pos4[si * 4] = d.positions[si * 3];
+                pos4[si * 4 + 1] = d.positions[si * 3 + 1];
+                pos4[si * 4 + 2] = d.positions[si * 3 + 2];
+                pos4[si * 4 + 3] = d.splat.opacities[si];
+                scale4[si * 4] = d.splat.scales[si * 3];
+                scale4[si * 4 + 1] = d.splat.scales[si * 3 + 1];
+                scale4[si * 4 + 2] = d.splat.scales[si * 3 + 2];
+            }
+            var texPos = splatTex(pos4, d.count);
+            var texScale = splatTex(scale4, d.count);
+            var texRot = splatTex(d.splat.rotations, d.count);
+            var texSH = splatTex(d.splat.sh, d.count * 12);
+
+            var sorted = new Int32Array(d.count);
+            for (var ii = 0; ii < d.count; ii++) { sorted[ii] = ii; }
+            var idxBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, sorted, gl.DYNAMIC_DRAW);
+
+            var worker = null;
+            try
+            {
+                var src = '(' + gsplatSortWorker.toString() + ')(self)';
+                var url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+                worker = new Worker(url);
+                URL.revokeObjectURL(url);
+                var centers = new Float32Array(d.count * 3);
+                centers.set(d.positions);
+                var opacities = new Float32Array(d.splat.opacities);
+                var scales = new Float32Array(d.splat.scales);
+                var initOrder = new Int32Array(d.count);
+                for (var oi = 0; oi < d.count; oi++) { initOrder[oi] = oi; }
+                worker.postMessage({
+                    init: true,
+                    centers: centers.buffer,
+                    opacities: opacities.buffer,
+                    scales: scales.buffer,
+                    order: initOrder.buffer
+                }, [centers.buffer, opacities.buffer, scales.buffer, initOrder.buffer]);
+            }
+            catch (e)
+            {
+                worker = null;
+            }
+
+            var cornerBuf = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
+            gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                -1, -1, 1, -1, -1, 1, 1, 1
+            ]), gl.STATIC_DRAW);
+
+            var vao = gl.createVertexArray();
+            gl.bindVertexArray(vao);
+            gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+            gl.enableVertexAttribArray(R.splatA.index);
+            gl.vertexAttribIPointer(R.splatA.index, 1, gl.INT, 0, 0);
+            gl.vertexAttribDivisor(R.splatA.index, 1);
+            gl.bindBuffer(gl.ARRAY_BUFFER, cornerBuf);
+            gl.enableVertexAttribArray(R.splatA.corner);
+            gl.vertexAttribPointer(R.splatA.corner, 2, gl.FLOAT, false, 0, 0);
+            gl.vertexAttribDivisor(R.splatA.corner, 0);
+            gl.bindVertexArray(null);
+
+            layer.gpu = {
+                refs: 1,
+                count: d.count,
+                splat: {
+                    vao: vao, idxBuf: idxBuf, cornerBuf: cornerBuf, sorted: sorted, worker: worker,
+                    drawCount: d.count, pendingSorted: null,
+                    lastCam: [0, 0, 0], lastDir: [0, 0, 0], lastFilterKey: '',
+                    texPos: texPos, texScale: texScale, texRot: texRot, texSH: texSH,
+                    texWidth: W, lastKey: ''
+                }
+            };
+            if (worker)
+            {
+                worker.onmessage = function (ev)
+                {
+                    var msg = ev.data;
+                    if (!msg || !msg.order) { return; }
+                    var g2 = layer.gpu && layer.gpu.splat;
+                    if (!g2) { return; }
+                    g2.pendingSorted = new Int32Array(msg.order.slice(0));
+                    g2.drawCount = msg.count || 0;
+                    worker.postMessage({ recycle: true, order: msg.order }, [msg.order]);
+                };
+            }
         }
         else
         {
@@ -1099,6 +1504,17 @@
         {
             g.refs--;
             return;
+        }
+
+        if (g.splat)
+        {
+            if (g.splat.worker) { g.splat.worker.terminate(); }
+            if (g.splat.idxBuf) { gl.deleteBuffer(g.splat.idxBuf); }
+            if (g.splat.cornerBuf) { gl.deleteBuffer(g.splat.cornerBuf); }
+            if (g.splat.texPos) { gl.deleteTexture(g.splat.texPos); }
+            if (g.splat.texScale) { gl.deleteTexture(g.splat.texScale); }
+            if (g.splat.texRot) { gl.deleteTexture(g.splat.texRot); }
+            if (g.splat.texSH) { gl.deleteTexture(g.splat.texSH); }
         }
 
         if (g.vao) { gl.deleteVertexArray(g.vao); }
@@ -1409,8 +1825,9 @@
             return;
         }
 
-        /* 面片不做 polygonOffset：源几何深度必须保持原样。
-         * 共面辅助图元由各自的裁剪空间前移量解决。 */
+        /* 开线框时把面片深度整体后移极小量（polygonOffset），
+         * 线框按原深度用 LEQUAL 通过共面测试；被其它面片挡住的边仍然失败。
+         * 不用裁剪空间深度 bias：远端深度精度不足时会把背面线也放出来。 */
         /* 开线框时把面片压暗一档（shaded with edges 的常规做法）。
          * 线框是固定的高亮白，面片不压暗的话白线压在亮蓝 / 亮橙面上会糊；
          * 压暗到 55%：荧光青线要"跳出来"，靠的就是面片够暗。
@@ -1449,6 +1866,16 @@
         var drawnTris = 0;
         var drawnChunks = 0;
         var tiles = g.chunks;
+
+        var wireOffset = !!layer.showWire && !layer.previewMat;
+        var wasPoly = wireOffset ? gl.isEnabled(gl.POLYGON_OFFSET_FILL) : false;
+        var polyFactor = wireOffset ? gl.getParameter(gl.POLYGON_OFFSET_FACTOR) : 0;
+        var polyUnits = wireOffset ? gl.getParameter(gl.POLYGON_OFFSET_UNITS) : 0;
+        if (wireOffset)
+        {
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset(1.0, 1.0);   // 正偏移 = 面片深度后移
+        }
         if (tiles && tiles.length > 1)
         {
             var planes = frustumFromMVP(mvp);
@@ -1494,6 +1921,18 @@
             this.stats.chunksTotal = (this.stats.chunksTotal || 0) + 1;
         }
         gl.bindVertexArray(null);
+
+        if (wireOffset)
+        {
+            if (wasPoly)
+            {
+                gl.polygonOffset(polyFactor, polyUnits);
+            }
+            else
+            {
+                gl.disable(gl.POLYGON_OFFSET_FILL);
+            }
+        }
 
         if (!noStat)
         {
@@ -1614,8 +2053,9 @@
             return;
         }
 
-        var verts = d.uniqVerts || null;
-        var triIdx = d.remap || null;
+        /* 与 GPU posBuffer 共用同一顶点表 / 面索引，避免裁剪后 soup 与焊接表混用。 */
+        var verts = g.uniqVerts || null;
+        var triIdx = g.srcIndex || null;
         if (!verts || !triIdx || verts.length < 3 || triIdx.length < g.triCount * 3)
         {
             var built = buildIndexed(d.positions, false);
@@ -1738,8 +2178,8 @@
         }
 
         /* overlay = true：由 renderFrame 在所有面片之后统一绘制。
-         * 深度测试保持开启：其他面片仍可遮挡线框；自身面片已用 polygonOffset(0,2)
-         * 固定后移，配合 LEQUAL 让共面线框稳定通过，且不受视角斜率影响。
+         * 深度测试保持开启：面片已用 polygonOffset(1,1) 后移，线框按原深度
+         * 配合 LEQUAL 显示共面边；被其它面片挡住的边仍然失败。
          * 关闭面片时的独立线框仍是 X-ray，显示所有边。 */
         var xray = !overlay && !layer.showFaces;
         if (xray)
@@ -1760,9 +2200,9 @@
         gl.useProgram(this.lineP);
         gl.uniformMatrix4fv(this.lineU.uMVP, false, mvp);
         gl.uniformMatrix4fv(this.lineU.uModel, false, this.modelOf(layer));
-        /* 线框前移一个极小的裁剪空间量，抵消线与面共面时的像素级深度差。
-         * 5e-5 只占视锥深度的 0.005%，真实在前的面片仍会遮挡。 */
-        gl.uniform1f(this.lineU.uDepthBias, overlay ? 0.00005 : 0.0);
+        /* 不再用裁剪空间深度 bias：远端深度精度不足时会把背面线也放出来。
+         * 共面关系由面片的 polygonOffset(1,1) + 这里 LEQUAL 解决。 */
+        gl.uniform1f(this.lineU.uDepthBias, 0.0);
         gl.uniform4f(this.lineU.uColor, wc[0], wc[1], wc[2], wa);
         gl.bindVertexArray(g.wireVao);
         gl.drawElements(gl.LINES, g.wireCount, gl.UNSIGNED_INT, 0);
@@ -1800,10 +2240,11 @@
             try { renderHooks.refreshProps(); } catch (e) { /* ignore */ }
         };
 
-        /* 边界是唯一需要全局去重的拓扑量，单独按需计算（computeTopo 已不再算它）。 */
+        /* 边界是唯一需要全局去重的拓扑量，单独按需计算（computeTopo 已不再算它）。
+         * 与线框一样必须用 GPU 正在用的顶点表 / 面索引。 */
         var d = layer.data;
-        var verts = d.uniqVerts || null;
-        var triIdx = d.remap || null;
+        var verts = g.uniqVerts || null;
+        var triIdx = g.srcIndex || null;
         if ((!verts || !triIdx || triIdx.length < g.triCount * 3) ||
             !global.MV.topology || !global.MV.topology.computeBoundaryAsync)
         {
@@ -2235,6 +2676,163 @@
         this.stats.draws++;
     };
 
+    /* 相机或过滤参数变化时请求 Worker 重排；结果异步写回 pendingSorted。 */
+    Renderer.prototype.requestSplatSort = function (layer, viewM)
+    {
+        var gsp = layer.gpu.splat;
+        if (!gsp.worker)
+        {
+            this.sortSplats(layer, viewM);
+            return;
+        }
+        var cam = this.curCamPos || [0, 0, 0];
+        var dir = [-viewM[2], -viewM[6], -viewM[10]];
+        var gs = layer.gs || {};
+        var filter = {
+            opacityMin: gs.opacityMin || 0,
+            scaleMin: gs.scaleMin || 0,
+            scaleMax: gs.scaleMax || 0
+        };
+        var fkey = filter.opacityMin + ',' + filter.scaleMin + ',' + filter.scaleMax;
+        var eps = 0.001;
+        var l = gsp.lastCam, ld = gsp.lastDir;
+        var moved = !(Math.abs(cam[0] - l[0]) < eps && Math.abs(cam[1] - l[1]) < eps &&
+            Math.abs(cam[2] - l[2]) < eps && Math.abs(dir[0] - ld[0]) < eps &&
+            Math.abs(dir[1] - ld[1]) < eps && Math.abs(dir[2] - ld[2]) < eps);
+        if (!moved && fkey === gsp.lastFilterKey) { return; }
+        l[0] = cam[0]; l[1] = cam[1]; l[2] = cam[2];
+        ld[0] = dir[0]; ld[1] = dir[1]; ld[2] = dir[2];
+        gsp.lastFilterKey = fkey;
+        gsp.worker.postMessage({ camera: true, cam: cam.slice(), dir: dir, filter: filter });
+    };
+
+    Renderer.prototype.sortSplats = function (layer, viewM)
+    {
+        var gl = this.gl;
+        var g = layer.gpu.splat;
+        var key = viewM[0].toFixed(5) + ',' + viewM[1].toFixed(5) + ',' + viewM[2].toFixed(5) + ',' +
+            viewM[4].toFixed(5) + ',' + viewM[5].toFixed(5) + ',' + viewM[6].toFixed(5) + ',' +
+            viewM[8].toFixed(5) + ',' + viewM[9].toFixed(5) + ',' + viewM[10].toFixed(5);
+        if (key === g.lastKey) { return; }
+        g.lastKey = key;
+
+        var pos = layer.data.positions;
+        var depth = g.depths;
+        var n = g.count;
+        var mn = Infinity, mx = -Infinity;
+        for (var i = 0; i < n; i++)
+        {
+            var z = viewM[2] * pos[i * 3] + viewM[6] * pos[i * 3 + 1] +
+                viewM[10] * pos[i * 3 + 2] + viewM[14];
+            depth[i] = z;
+            if (z < mn) { mn = z; }
+            if (z > mx) { mx = z; }
+        }
+        var counts = g.counts;
+        var offsets = g.offsets;
+        counts.fill(0);
+        var span = Math.max(mx - mn, 1e-6);
+        for (var j = 0; j < n; j++)
+        {
+            var b = Math.min(1023, Math.floor((depth[j] - mn) / span * 1023));
+            counts[b]++;
+        }
+        var acc = 0;
+        for (var c = 1023; c >= 0; c--)
+        {
+            offsets[c] = acc;   // 大 depth 的桶排前面
+            acc += counts[c];
+        }
+        for (var k = 0; k < n; k++)
+        {
+            var bk = Math.min(1023, Math.floor((depth[k] - mn) / span * 1023));
+            g.sorted[offsets[bk]++] = k;   // far → near
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, g.idxBuf);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, g.sorted);
+    };
+
+    /* 每帧 3DGS 绘制：上传排序索引、设置过滤/曝光/SH 参数、实例化 quad 混合。 */
+    Renderer.prototype.drawSplats = function (layer, viewM, ctx, view, alpha)
+    {
+        var gl = this.gl;
+        var g = layer.gpu;
+        if (!g || !g.splat || !g.count) { return; }
+        var gsp = g.splat;
+        this.requestSplatSort(layer, viewM);
+        if (gsp.pendingSorted)
+        {
+            gsp.sorted.set(gsp.pendingSorted);
+            gsp.pendingSorted = null;
+            gl.bindBuffer(gl.ARRAY_BUFFER, gsp.idxBuf);
+            gl.bufferSubData(gl.ARRAY_BUFFER, 0, gsp.sorted);
+        }
+        var drawCount = gsp.drawCount || 0;
+
+        var wasBlend = gl.isEnabled(gl.BLEND);
+        var wasDepth = gl.getParameter(gl.DEPTH_WRITEMASK);
+        var bs = gl.getParameter(gl.BLEND_SRC_RGB);
+        var bd = gl.getParameter(gl.BLEND_DST_RGB);
+        var bsa = gl.getParameter(gl.BLEND_SRC_ALPHA);
+        var bda = gl.getParameter(gl.BLEND_DST_ALPHA);
+
+        gl.useProgram(this.splatP);
+        gl.uniformMatrix4fv(this.splatU.uView, false, viewM);
+        gl.uniformMatrix4fv(this.splatU.uProj, false, this.curProj);
+        gl.uniformMatrix4fv(this.splatU.uModel, false, this.modelOf(layer));
+        var gs = layer.gs || {
+            opacityMin: 0.02, scaleMin: 0, scaleMax: 0, maxPx: 64,
+            minPx: 0, exposure: 1, alpha: 1, shDegree: 3
+        };
+        gl.uniform2f(this.splatU.uViewport, view.w, view.h);
+        gl.uniform1f(this.splatU.uOpacityMin, gs.opacityMin || 0);
+        gl.uniform1f(this.splatU.uScaleMin, gs.scaleMin || 0);
+        gl.uniform1f(this.splatU.uScaleMax, gs.scaleMax || 0);
+        gl.uniform1f(this.splatU.uMinPx, gs.minPx || 0);
+        gl.uniform1f(this.splatU.uMaxSplatPx, gs.maxPx || 64);
+        gl.uniform1f(this.splatU.uExposure, gs.exposure == null ? 1 : gs.exposure);
+        gl.uniform1i(this.splatU.uSHDegree, gs.shDegree == null ? 3 : gs.shDegree);
+        gl.uniform3fv(this.splatU.uCamPos, this.curCamPos || [0, 0, 0]);
+        gl.uniform1i(this.splatU.uTexWidth, g.splat.texWidth);
+        gl.uniform1f(this.splatU.uGlobalAlpha, alpha * (gs.alpha == null ? 1 : gs.alpha));
+
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, g.splat.texPos);
+        gl.uniform1i(this.splatU.uPosTex, 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, g.splat.texScale);
+        gl.uniform1i(this.splatU.uScaleTex, 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, g.splat.texRot);
+        gl.uniform1i(this.splatU.uRotTex, 2);
+        gl.activeTexture(gl.TEXTURE3);
+        gl.bindTexture(gl.TEXTURE_2D, g.splat.texSH);
+        gl.uniform1i(this.splatU.uSHTex, 3);
+
+        gl.depthMask(false);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // 片元已预乘 alpha
+        gl.bindVertexArray(g.splat.vao);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, drawCount);
+        gl.bindVertexArray(null);
+
+        gl.depthMask(wasDepth);
+        /* 无论进入时 BLEND 是否开启，都必须恢复 blendFunc。
+         * 否则 3DGS 的预乘混合会泄漏给后续非预乘 ghost 图层，使 alpha 失效。 */
+        gl.blendFuncSeparate(bs, bd, bsa, bda);
+        if (wasBlend)
+        {
+            gl.enable(gl.BLEND);
+        }
+        else
+        {
+            gl.disable(gl.BLEND);
+        }
+
+        this.stats.draws++;
+        this.stats.points += drawCount;
+    };
+
     Renderer.prototype.drawNormals = function (layer, mvp, alpha)
     {
         var gl = this.gl;
@@ -2307,6 +2905,7 @@
             var cam = v.camera;
             cam.viewMatrix(viewM);
             cam.projMatrix(proj, v.w / Math.max(v.h, 1));
+            this.curProj = proj;
             global.MV.math.Mat4.multiply(mvp, proj, viewM);
 
             // 光照方向：世界空间 → 视图空间（跟随相机 / 用户指定方位角+俯仰角）
@@ -2408,11 +3007,14 @@
             this.drawList(opaque, v, mvp, viewM, ctx, false);
             gl.depthMask(false);
             gl.enable(gl.BLEND);
+            /* 非 3DGS 图层输出非预乘颜色；显式恢复标准 alpha 混合，
+             * 避免任何其它绘制路径遗留 blendFunc。 */
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
             this.drawList(trans, v, mvp, viewM, ctx, true);
 
             // 线框 overlay：所有面片画完后统一绘制，保留深度测试。
-            // 面片自身已 polygonOffset(0,2) 后移，线框用 LEQUAL 通过；
-            // 其他真实在前的面片仍会遮挡线框，不变成 X-ray。
+            // 开线框的面片已用 polygonOffset(1,1) 后移；线框按原深度用 LEQUAL
+            // 显示共面边，其他真实在前的面片仍会遮挡线框，不变成 X-ray。
             // 线框 / 边界叠加：透明 ghost 用与灰点一致的低 alpha，主图与实体 ghost 保持不透明
             var ghostLineAlpha = Math.min(1, (this.ghostAlpha || 0.16) * 1.45);
             gl.enable(gl.DEPTH_TEST);
@@ -2421,7 +3023,7 @@
             {
                 var wiItem = v.layers[wi];
                 var wl = wiItem.layer;
-                if (!wl || wl.kind !== 'mesh' || !wl.visible || !wl.showWire || !wl.gpu)
+                if (!wl || wl.kind !== 'mesh' || !wl.visible || !wl.showWire || !wl.gpu || wl.previewMat)
                 {
                     continue;
                 }
@@ -2496,6 +3098,13 @@
             }
             else
             {
+                if (lay.data.splat && lay.gpu.splat)
+                {
+                    var sa = item.ghost && ctx.settings.ghostMode !== 1
+                        ? Math.min(1, (this.ghostAlpha || 0.16) * 1.45) : lay.opacity;
+                    this.drawSplats(lay, viewM, ctx, view, sa);
+                    continue;
+                }
                 var ps = lay.pointSize * ctx.settings.pointScale * (ctx.dpr || 1);
                 if (item.ghost && ctx.settings.ghostMode !== 1)
                 {

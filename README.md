@@ -1,7 +1,7 @@
 # 3D Viewer
 
 > 零依赖的 WebGL2 三维查看器，用于网格与点云的双窗并排对比。无需构建，开箱即用。
-> 当前版本：`1.0.6.0`。
+> 当前版本：`1.0.6.1`。
 
 ![双窗并排对比：左窗点云按方向着色，右窗点云叠加在灰色 ghost 上](docs/images/dual-window.png)
 
@@ -71,7 +71,7 @@ index.html?single=1&url=model.stl&slot=A&url2=model_points.xyz&slot2=B
 |---|---|
 | **双窗并排** | 左右两个独立视口各放一份数据，相机可独立或同步；支持把一侧作半透明叠加层投到另一侧 |
 | **多格式** | STL（binary / ASCII）、OBJ、PLY、OFF、GLB / glTF、PCD（ascii / binary）、点云文本（xyz / csv / txt / pts …） |
-| **三维裁剪** | 矩形 / 多边形框选，空格连续追加选区，一次拆成「选中」与「剩余」两个图层 |
+| **三维裁剪** | 矩形 / 多边形框选，空格连续追加选区，一次拆成「选中」与「剩余」两个图层；3DGS 裁剪保留高斯属性，不降级为普通点云 |
 | **投影方式** | 默认正交，可切透视；左键绕光标下表面点旋转，滚轮朝光标缩放 |
 | **场景 CLI** | 启动时导入、运行中 `load` 命令、JSON 场景自动执行 + 截图 + `report.json` |
 | **孔径测量** | 点击拾取点位，实时计算两点距离 |
@@ -115,7 +115,7 @@ load "D:\data\c.stl" B
 serve.bat --scenario scenarios/regress.json --out _artifacts/run1 --scenario-exit
 ```
 
-`scenario.json` 支持 `load / projection / ghost / fit / wait / screenshot` 步骤，结束后在输出目录生成 PNG 与 `report.json`。
+`scenario.json` 支持 `load / projection / ghost / fit / camera / wait / screenshot` 步骤，结束后在输出目录生成 PNG 与 `report.json`。
 
 ### 手动启动
 
@@ -220,12 +220,17 @@ fetch('js/core.js')
 | 三角网格 | `.stl` | binary / ASCII；STL 无共享顶点信息，加载时按坐标去重（约省 80% 顶点） |
 | 三角网格 | `.obj` | 保留原始 `v` / `f` 拓扑，不做顶点合并 |
 | 三角网格 | `.ply` | ASCII / binary |
+| 3DGS | `.ply` | 真正高斯渲染：3D 协方差投影为屏幕椭圆，深度排序 alpha 混合，支持 3 阶球谐视角相关颜色 |
 | 三角网格 | `.off` / `.coff` | 任意边形按扇形三角化；COFF 读取顶点色 |
 | 三角网格 | `.glb` / `.gltf` | glTF 2.0；GLB 自包含，`.gltf` 需内联 `data:` buffer；自动把 Y 轴向上转成 Z 轴向上 |
 | 点云 | `.pcd` | ascii / binary；读取 `rgb` 字段并解包成顶点色 |
 | 点云 | `.xyz` `.csv` `.txt` | 空白或逗号分隔，支持额外标量列 |
 
 PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，不会报「没有可显示的数据」。OBJ 的 `v x y z r g b` 顶点色与 COFF 顶点色都会保留。
+
+3DGS 的 `.ply` 走 WebGL2 高斯渲染：把每个高斯的 `scale / rot` 转成 3D 协方差，按相机投影成 2D 椭圆，再按深度排序做 alpha 混合；颜色用 `f_dc_* / f_rest_*` 的 3 阶球谐按视线方向计算。深度排序在 Worker 中异步计数排序，相机静止时不重排；百万级场景仍受 CPU / 显存限制。
+
+顶部「工具 → 3DGS」仅在选中 3DGS 图层时可用，非 3DGS 图层显示灰色禁用。工具箱提供去背景 / 清伪影预设，以及 α 下限、世界尺度上下限、最小/最大屏幕像素、曝光、强度、球谐阶数等参数。浮层常驻，仅右上角 `×` 关闭，可拖拽和缩放；浮层打开时切换图层会自动同步目标，α / 尺度过滤会在排序 Worker 中提前筛除并缩短 `drawCount`，其余过滤在 GPU 顶点着色器中完成，不修改原始数据。
 
 超过内存预算时会在加载前弹窗确认，可选择按比例下采样。
 
@@ -270,7 +275,7 @@ PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，�
 
 **槽位含义**：`A` 左侧、`B` 右侧、`S` 公共（两侧同时显示）。图层可在槽位间移动或拷贝，移动后可作为对面模型的半透明叠加层（ghost）。
 
-**场景树**：支持父子层级。网格加载后显示 `72.7k 面 · 38.4k 点`；选中网格后其下方出现 `vertices` 子项，点击查看顶点数与包围盒，右键可把顶点拷成点云图层。
+**场景树**：支持父子层级，图层名左侧用透明方形容器承载类型图标：无向图表示网格、同款节点但不连线表示点云、RGB 交错扁椭圆表示 3DGS；网格 / 点云图标使用图层配色，3DGS 图标使用三原色叠加。网格加载后显示 `72.7k 面 · 38.4k 点`；选中网格后其下方出现 `vertices` 子项，点击查看顶点数与包围盒，右键可把顶点拷成点云图层。
 
 **侧栏**：可左右拖拽调宽（220~620px）；场景树与下方属性区之间可上下拖拽，各自独立滚动。
 下方三个标签页（图层属性 / 视图设置 / 数据对齐）共用一套排版：分组标题、行高、标签左对齐、勾选框右对齐。
@@ -320,7 +325,7 @@ PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，�
 应用裁剪 → 拆成 _segmented / _remaining 两个图层，退出裁剪
 ```
 
-裁剪产生的两个图层是完整的几何体，可继续参与后续裁剪或优化。
+裁剪产生的两个图层是完整的几何体，可继续参与后续裁剪或优化；裁剪 3DGS 图层时保留 `scale / rot / opacity / SH`，结果仍是 3DGS。
 
 ---
 
@@ -345,7 +350,7 @@ PLY / OBJ / OFF / glTF **可以只有顶点、没有面**：按点云载入，�
 3DViewer/
 ├── index.html            单页入口
 ├── serve.bat             一键启动本地服务 / CLI 导入 / 场景自动化
-├── README.md / CHANGELOG.md / LICENSE
+├── README.md / LICENSE
 ├── server/
 │   ├── serve.py          静态服务 + CLI / 场景接口
 │   └── bridge.py         同源 optimize 桥接

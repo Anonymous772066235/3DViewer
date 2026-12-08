@@ -691,6 +691,65 @@
 
 
 
+    /* 场景树类型徽标：透明方形容器；网格为无向图，点云为点簇，3DGS 为 RGB 交错椭圆。 */
+    function layerKindTag(layer)
+    {
+        var d = layer.data || {};
+        var color = layer.color || '#6b7078';
+        var tag;
+        if (d.splat)
+        {
+            tag = {
+                cls: 'gs',
+                title: '3DGS 高斯点云',
+                svg: '<svg viewBox="0 0 24 24" aria-hidden="true" style="isolation:isolate">' +
+                    '<ellipse cx="9" cy="12" rx="7.5" ry="3" transform="rotate(-22 9 12)" ' +
+                    'fill="#ff4d4f" fill-opacity=".42" stroke="#ff4d4f" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
+                    '<ellipse cx="14" cy="11" rx="7" ry="2.7" transform="rotate(24 14 11)" ' +
+                    'fill="#52c41a" fill-opacity=".42" stroke="#52c41a" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
+                    '<ellipse cx="12" cy="14" rx="6.5" ry="2.5" transform="rotate(-75 12 14)" ' +
+                    'fill="#4d8dff" fill-opacity=".42" stroke="#4d8dff" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
+                    '</svg>'
+            };
+        }
+        else if (layer.kind === 'mesh')
+        {
+            tag = {
+                cls: 'mesh',
+                title: '三角网格',
+                svg: '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                    '<g fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".75">' +
+                    '<path d="M5 6 L12 3 L19 8 L16 17 L7 18 Z"/>' +
+                    '<path d="M5 6 L16 17 M12 3 L7 18 M19 8 L7 18"/>' +
+                    '</g>' +
+                    '<g fill="currentColor">' +
+                    '<circle cx="5" cy="6" r="2"/>' +
+                    '<circle cx="12" cy="3" r="2"/>' +
+                    '<circle cx="19" cy="8" r="2"/>' +
+                    '<circle cx="16" cy="17" r="2"/>' +
+                    '<circle cx="7" cy="18" r="2"/>' +
+                    '</g></svg>'
+            };
+        }
+        else
+        {
+            tag = {
+                cls: 'points',
+                title: '点云',
+                svg: '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                    '<g fill="currentColor">' +
+                    '<circle cx="5" cy="6" r="2"/>' +
+                    '<circle cx="12" cy="3" r="2"/>' +
+                    '<circle cx="19" cy="8" r="2"/>' +
+                    '<circle cx="16" cy="17" r="2"/>' +
+                    '<circle cx="7" cy="18" r="2"/>' +
+                    '</g></svg>'
+            };
+        }
+        tag.color = color;
+        return tag;
+    }
+
     /* 场景树节点的悬停提示：文件来源、大小、修改时间、归属等 */
     function layerTooltip(layer)
     {
@@ -1015,6 +1074,11 @@
     {
         renderTree();
         renderProps();
+        /* 工具箱常驻时切换图层：同步目标图层与可用状态。 */
+        if (global.MV.ui && global.MV.ui.refreshGsToolsMenu)
+        {
+            global.MV.ui.refreshGsToolsMenu();
+        }
     }
 
     function renderTree()
@@ -1033,7 +1097,8 @@
             var SL = app.layers[si];
             sig += '|' + SL.id + ',' + (SL.visible ? 1 : 0) + ',' + SL.kind + ',' + SL.slot +
                    ',' + SL.name + ',' + SL.color + ',' + (SL.parentId || 0) + ',' +
-                   (SL.data ? SL.data.count : 0) + ',' + (SL.data ? SL.data.vertCount : 0);
+                   (SL.data ? SL.data.count : 0) + ',' + (SL.data ? SL.data.vertCount : 0) + ',' +
+                   ((SL.data && SL.data.splat) ? 1 : 0);
         }
         if (sig === lastTreeSign)
         {
@@ -1160,8 +1225,11 @@
                     app.markDirty();
                 });
 
-                var dot = el('span', 'dot');
-                dot.style.background = layer.color;
+                var kt = layerKindTag(layer);
+                var kindTag = el('span', 'kind-tag ' + kt.cls, kt.svg ? '' : kt.icon);
+                if (kt.svg) { kindTag.innerHTML = kt.svg; }
+                kindTag.title = layer.name + ' · ' + kt.title + '（颜色：' + kt.color + '）';
+                kindTag.style.color = kt.color;
 
                 var tip = layerTooltip(layer);
                 var name = el('span', 'lname', layer.name);
@@ -1207,7 +1275,7 @@
                 });
 
                 row.appendChild(chk2);
-                row.appendChild(dot);
+                row.appendChild(kindTag);
                 row.appendChild(name);
                 row.appendChild(lid);
                 row.appendChild(meta);
@@ -1371,6 +1439,20 @@
         return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
     }
 
+    function gsCfg(l)
+    {
+        var d = {
+            opacityMin: 0.02, scaleMin: 0, scaleMax: 0, maxPx: 64,
+            minPx: 0, exposure: 1, alpha: 1, shDegree: 3
+        };
+        if (!l || !l.gs) { return d; }
+        for (var k in d)
+        {
+            if (l.gs[k] != null) { d[k] = l.gs[k]; }
+        }
+        return d;
+    }
+
     function renderProps()
     {
         // 选中「vertices」占位项时，只显示顶点信息区
@@ -1459,7 +1541,8 @@
             var kind = r.getAttribute('data-prop');
             var show = (kind === 'base') ||
                        (kind === 'mesh' && layer.kind === 'mesh') ||
-                       (kind === 'points' && layer.kind === 'points');
+                       (kind === 'points' && layer.kind === 'points') ||
+                       (kind === 'gsplat' && !!(layer.data && layer.data.splat));
             r.classList.toggle('show', !!show);
         });
 
@@ -1484,6 +1567,19 @@
         if (pcm === 5 && !(layer.data.scalars && layer.data.scalars.length)) { pcm = 0; }
         if (pcm !== 0 && pcm !== 1 && pcm !== 2 && pcm !== 5) { pcm = 0; }
         $('p-pointcolor').value = String(pcm);
+
+        if (layer.data && layer.data.splat)
+        {
+            var gs = gsCfg(layer);
+            $('p-gs-opacitymin').value = gs.opacityMin;
+            $('p-gs-scalemax').value = gs.scaleMax;
+            $('p-gs-scalemin').value = gs.scaleMin;
+            $('p-gs-minpx').value = gs.minPx;
+            $('p-gs-maxpx').value = gs.maxPx;
+            $('p-gs-exposure').value = gs.exposure;
+            $('p-gs-alpha').value = gs.alpha;
+            $('p-gs-sh').value = String(gs.shDegree);
+        }
 
         // 标量场列表（CloudCompare 的 Scalar field）
         var sfs = layer.data.scalars || [];
@@ -6929,6 +7025,123 @@
             });
         }
 
+        /* 3DGS 工具箱：与视角清单一样作为独立浮层，避免被 tools-menu 的点击关闭。 */
+        var gsMenuBtn = $('btn-gs-tools');
+        var gsMenu = $('gs-tools-menu');
+        var gsMenuPos = null;          // 本次会话内记住拖动后的位置
+        if (gsMenuBtn && gsMenu)
+        {
+            gsMenu.style.position = 'fixed';
+            gsMenu.style.margin = '0';
+            gsMenu.style.zIndex = '60';
+
+            function refreshGsToolsMenu()
+            {
+                var l = app.getSelected();
+                var ok = !!(l && l.data && l.data.splat);
+                if (gsMenuBtn) { gsMenuBtn.disabled = !ok; }
+                var label = $('gs-tools-target-text');
+                if (label) { label.textContent = ok ? ('3DGS：' + l.name) : '未选中 3DGS 图层'; }
+                var ids = ['p-gs-bg', 'p-gs-clean', 'p-gs-reset', 'p-gs-opacitymin',
+                    'p-gs-scalemax', 'p-gs-scalemin', 'p-gs-minpx', 'p-gs-maxpx',
+                    'p-gs-exposure', 'p-gs-alpha', 'p-gs-sh'];
+                for (var ii = 0; ii < ids.length; ii++)
+                {
+                    var el = $(ids[ii]);
+                    if (el) { el.disabled = !ok; }
+                }
+                if (ok) { renderProps(); }
+            }
+            global.MV.ui.refreshGsToolsMenu = refreshGsToolsMenu;
+
+            gsMenuBtn.addEventListener('click', function (ev)
+            {
+                ev.stopPropagation();
+                var others = ['load-menu', 'export-menu', 'plugins-menu', 'tools-menu', 'views-menu'];
+                for (var oi = 0; oi < others.length; oi++)
+                {
+                    var om = $(others[oi]);
+                    if (om) { om.classList.add('hidden'); }
+                }
+
+                refreshGsToolsMenu();
+                gsMenu.classList.remove('hidden');
+                var mr = gsMenu.getBoundingClientRect();
+                var mw = mr.width || gsMenu.offsetWidth || 276;
+                var mh = mr.height || gsMenu.offsetHeight || 260;
+                var wW = global.innerWidth || 1200;
+                var wH = global.innerHeight || 800;
+                var left, top;
+                if (gsMenuPos)
+                {
+                    left = gsMenuPos.left;
+                    top = gsMenuPos.top;
+                }
+                else
+                {
+                    left = (wW - mw) / 2;
+                    top = (wH - mh) / 2;
+                }
+                left = Math.max(4, Math.min(left, wW - mw - 4));
+                top = Math.max(4, Math.min(top, wH - mh - 4));
+                gsMenu.style.left = Math.round(left) + 'px';
+                gsMenu.style.top = Math.round(top) + 'px';
+                gsMenuBtn.classList.add('active');
+            });
+            gsMenu.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+            /* 常驻浮层：只由右上角 × 关闭，点击画布 / 其它面板不关闭。 */
+            var gsClose = $('gs-tools-close');
+            if (gsClose)
+            {
+                gsClose.addEventListener('pointerdown', function (ev) { ev.stopPropagation(); });
+                gsClose.addEventListener('click', function (ev)
+                {
+                    ev.stopPropagation();
+                    gsMenu.classList.add('hidden');
+                    gsMenuBtn.classList.remove('active');
+                });
+            }
+
+            /* 标题栏拖动：位置只在本次会话内记住；右下角用原生 resize 改尺寸。 */
+            var gsHandle = gsMenu.querySelector('.menu-label');
+            var gsDrag = null;
+            if (gsHandle)
+            {
+                gsHandle.addEventListener('pointerdown', function (ev)
+                {
+                    if (ev.button !== 0) { return; }
+                    ev.stopPropagation();
+                    var r = gsMenu.getBoundingClientRect();
+                    gsDrag = { dx: ev.clientX - r.left, dy: ev.clientY - r.top };
+                    gsHandle.setPointerCapture(ev.pointerId);
+                    ev.preventDefault();
+                });
+                gsHandle.addEventListener('pointermove', function (ev)
+                {
+                    if (!gsDrag) { return; }
+                    ev.stopPropagation();
+                    var r = gsMenu.getBoundingClientRect();
+                    var x = Math.max(0, Math.min(ev.clientX - gsDrag.dx,
+                        (global.innerWidth || 1200) - r.width));
+                    var y = Math.max(0, Math.min(ev.clientY - gsDrag.dy,
+                        (global.innerHeight || 800) - r.height));
+                    gsMenu.style.left = Math.round(x) + 'px';
+                    gsMenu.style.top = Math.round(y) + 'px';
+                });
+                gsHandle.addEventListener('pointerup', function (ev)
+                {
+                    if (!gsDrag) { return; }
+                    gsDrag = null;
+                    gsMenuPos = {
+                        left: parseInt(gsMenu.style.left, 10) || 0,
+                        top: parseInt(gsMenu.style.top, 10) || 0
+                    };
+                    try { gsHandle.releasePointerCapture(ev.pointerId); } catch (e) { /* ignore */ }
+                });
+            }
+        }
+
         $('btn-view-add').addEventListener('click', function ()
         {
             var item = app.addCurrentView();
@@ -7273,6 +7486,42 @@
             updateColorBar();
             app.markDirty();
         });
+
+        function applyGs(key, value)
+        {
+            var l = app.getSelected();
+            if (!l || !l.data || !l.data.splat) { return; }
+            if (!l.gs) { l.gs = gsCfg(null); }
+            l.gs[key] = value;
+            app.markDirty();
+        }
+        $('p-gs-opacitymin').addEventListener('input', function () { applyGs('opacityMin', parseFloat(this.value)); });
+        $('p-gs-scalemax').addEventListener('input', function () { applyGs('scaleMax', parseFloat(this.value)); });
+        $('p-gs-scalemin').addEventListener('input', function () { applyGs('scaleMin', parseFloat(this.value)); });
+        $('p-gs-minpx').addEventListener('input', function () { applyGs('minPx', parseFloat(this.value)); });
+        $('p-gs-maxpx').addEventListener('input', function () { applyGs('maxPx', parseFloat(this.value)); });
+        $('p-gs-exposure').addEventListener('input', function () { applyGs('exposure', parseFloat(this.value)); });
+        $('p-gs-alpha').addEventListener('input', function () { applyGs('alpha', parseFloat(this.value)); });
+        $('p-gs-sh').addEventListener('change', function () { applyGs('shDegree', parseInt(this.value, 10)); });
+
+        function setGsPreset(p)
+        {
+            var l = app.getSelected();
+            if (!l || !l.data || !l.data.splat) { return; }
+            l.gs = gsCfg(null);
+            for (var k in p) { if (p[k] != null) { l.gs[k] = p[k]; } }
+            renderProps();
+            app.markDirty();
+        }
+        $('p-gs-bg').addEventListener('click', function ()
+        {
+            setGsPreset({ opacityMin: 0.10, scaleMax: 1.0 });
+        });
+        $('p-gs-clean').addEventListener('click', function ()
+        {
+            setGsPreset({ opacityMin: 0.20, scaleMax: 0.6, minPx: 0.6, maxPx: 48, shDegree: 3 });
+        });
+        $('p-gs-reset').addEventListener('click', function () { setGsPreset({}); });
 
         $('p-sf').addEventListener('change', function ()
         {

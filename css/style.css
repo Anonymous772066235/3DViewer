@@ -402,12 +402,28 @@ button.danger-btn:hover {
     box-shadow: inset 2px 0 0 var(--accent);
 }
 
-.tree-item .dot {
-    width: 9px;
-    height: 9px;
-    border-radius: 2px;
-    flex: 0 0 9px;
-    border: 1px solid rgba(255, 255, 255, .25);
+/* 数据类型图标：透明方形容器，图标本身使用图层颜色并尽量占满容器 */
+.tree-item .kind-tag {
+    flex: 0 0 24px;
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    line-height: 22px;
+    text-align: center;
+    border-radius: 4px;
+    font-size: 18px;
+    font-weight: 700;
+    background: transparent;
+    border: 1px solid transparent;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, .45);
+}
+.tree-item .kind-tag.points { font-size: 19px; }
+.tree-item .kind-tag svg {
+    display: block;
+    width: 22px;
+    height: 22px;
+    overflow: visible;
+    filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .45));
 }
 
 .tree-item .lname {
@@ -1529,6 +1545,11 @@ button.danger:hover {
     border-color: var(--accent);
     /* 蓝底必须配白字：两种主题下 --text（深/浅）在蓝底上对比都不足 4.5:1 */
     color: #ffffff;
+}
+
+.menu-btn:disabled {
+    opacity: .42;
+    cursor: not-allowed;
 }
 
 .menu {
@@ -4082,6 +4103,70 @@ html.theme-light #statusbar.expanded {
 
 html.theme-light #sidebar .panel-tabs {
     background: var(--bg-soft);
+}
+
+/* 工具菜单内的 3DGS 工具箱：独立浮层，fixed 定位由 JS 设置 */
+#gs-tools-menu {
+    margin: 0;
+    width: 276px;
+    min-width: 240px;
+    min-height: 180px;
+    max-width: 70vw;
+    max-height: 70vh;
+    overflow: auto;
+    resize: both;
+    padding: 8px 10px;
+    z-index: 60;
+}
+#gs-tools-menu > .menu-label {
+    position: sticky;
+    top: -8px;
+    background: var(--bg);
+    z-index: 2;
+    cursor: move;
+    user-select: none;
+    border-bottom: 1px solid var(--line-soft);
+}
+#gs-tools-menu > .menu-label:hover { color: var(--accent); }
+#gs-tools-menu > .menu-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+#gs-tools-menu .menu-close {
+    width: auto;
+    padding: 0 2px;
+    border: none;
+    background: transparent;
+    color: var(--dim);
+    font-size: 16px;
+    line-height: 1;
+}
+#gs-tools-menu .menu-close:hover { color: var(--accent); }
+#gs-tools-menu .prop-row { display: flex; }
+#gs-tools-menu .prop-row > label { width: 58px; flex-basis: 58px; }
+#gs-tools-menu input[type="number"] { width: 72px; }
+#gs-tools-menu select { width: 116px; }
+#gs-tools-menu .pane-hint { flex: 1; text-align: right; font-size: 10px; }
+#gs-tools-menu .gs-presets {
+    display: flex;
+    gap: 5px;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    background: var(--bg-soft);
+}
+#gs-tools-menu .gs-presets button {
+    flex: 1 1 0;
+    width: auto;
+    padding: 4px 2px;
+    border: 1px solid var(--line);
+    background: var(--bg);
+}
+#gs-tools-menu .gs-presets button:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
 }
 
 /* 工具菜单内的「视角」子菜单：悬停/点击向右展开 */
