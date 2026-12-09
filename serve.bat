@@ -1,6 +1,7 @@
 @echo off
 rem Local launcher: static viewer + optimize bridge run in ONE process (same origin).
-rem Usage: double-click this file, the browser opens http://127.0.0.1:8765/ automatically.
+rem Usage: double-click this file; the browser opens the selected local URL.
+rem Default port is 8765; if unavailable, the first usable fallback port is chosen.
 setlocal
 chcp 65001 >nul
 set "DIR=%~dp0"
@@ -67,7 +68,19 @@ if not defined PY (
     exit /b 1
 )
 
-set "VIEWER_PORT=%PORT%"
+rem 4) Port selection: VIEWER_PORT from environment wins; otherwise probe candidates.
+if not defined VIEWER_PORT (
+    set "VIEWER_PORT=%PORT%"
+    for %%P in (%PORT% 8877 8888 8899 9000) do (
+        %PY% -c "import socket; s=socket.socket(); s.bind(('127.0.0.1',%%P)); s.close()" >nul 2>nul
+        if not errorlevel 1 (
+            set "VIEWER_PORT=%%P"
+            goto :PORT_READY
+        )
+    )
+)
+:PORT_READY
+echo [PORT] Using %VIEWER_PORT%
 %PY% "%DIR%server\serve.py" %*
 echo.
 echo Server stopped. Press any key to close this window...

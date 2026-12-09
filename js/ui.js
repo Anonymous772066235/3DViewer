@@ -691,7 +691,8 @@
 
 
 
-    /* 场景树类型徽标：透明方形容器；网格为无向图，点云为点簇，3DGS 为 RGB 交错椭圆。 */
+    /* 场景树类型徽标：透明方形容器；网格为无向图，点云为点簇，
+     * 3DGS 为 RGB 外层柔光 + 内层实心交错椭圆（screen 叠加，三原色混色）。 */
     function layerKindTag(layer)
     {
         var d = layer.data || {};
@@ -703,12 +704,18 @@
                 cls: 'gs',
                 title: '3DGS 高斯点云',
                 svg: '<svg viewBox="0 0 24 24" aria-hidden="true" style="isolation:isolate">' +
-                    '<ellipse cx="9" cy="12" rx="7.5" ry="3" transform="rotate(-22 9 12)" ' +
-                    'fill="#ff4d4f" fill-opacity=".42" stroke="#ff4d4f" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
-                    '<ellipse cx="14" cy="11" rx="7" ry="2.7" transform="rotate(24 14 11)" ' +
-                    'fill="#52c41a" fill-opacity=".42" stroke="#52c41a" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
-                    '<ellipse cx="12" cy="14" rx="6.5" ry="2.5" transform="rotate(-75 12 14)" ' +
-                    'fill="#4d8dff" fill-opacity=".42" stroke="#4d8dff" stroke-width="1.4" style="mix-blend-mode:screen"/>' +
+                    '<ellipse cx="9" cy="12" rx="9" ry="5" transform="rotate(-22 9 12)" ' +
+                    'fill="#ff4d4f" fill-opacity=".30" style="filter:blur(.85px);mix-blend-mode:screen"/>' +
+                    '<ellipse cx="14" cy="11" rx="8.5" ry="4.6" transform="rotate(24 14 11)" ' +
+                    'fill="#52c41a" fill-opacity=".30" style="filter:blur(.85px);mix-blend-mode:screen"/>' +
+                    '<ellipse cx="12" cy="14" rx="8" ry="4.3" transform="rotate(-75 12 14)" ' +
+                    'fill="#4d8dff" fill-opacity=".30" style="filter:blur(.85px);mix-blend-mode:screen"/>' +
+                    '<ellipse cx="9" cy="12" rx="6.8" ry="3.2" transform="rotate(-22 9 12)" ' +
+                    'fill="#ff4d4f" fill-opacity=".78" style="filter:blur(.4px);mix-blend-mode:screen"/>' +
+                    '<ellipse cx="14" cy="11" rx="6.3" ry="2.9" transform="rotate(24 14 11)" ' +
+                    'fill="#52c41a" fill-opacity=".78" style="filter:blur(.4px);mix-blend-mode:screen"/>' +
+                    '<ellipse cx="12" cy="14" rx="5.8" ry="2.7" transform="rotate(-75 12 14)" ' +
+                    'fill="#4d8dff" fill-opacity=".78" style="filter:blur(.4px);mix-blend-mode:screen"/>' +
                     '</svg>'
             };
         }
@@ -6729,8 +6736,8 @@
         if (dropHint)
         {
             dropHint.textContent = single
-                ? '拖拽Mesh或点云到窗口任意位置'
-                : '拖拽Mesh或点云左侧右侧';
+                ? '拖拽 Mesh / 点云 / 3DGS 到窗口任意位置'
+                : '拖拽 Mesh / 点云 / 3DGS 到左侧或右侧';
         }
 
         $('btn-single').textContent = single ? '双窗' : '单窗';

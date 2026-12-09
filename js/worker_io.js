@@ -663,6 +663,99 @@
         return { format: format, elements: elements };
     }
 
+    /* Gaussian PLY 变体字段别名。
+     * 标准 3DGS：f_dc_* + opacity(logit) + scale_*(log) + rot_*(w,x,y,z)。
+     * 常见变体：dc_* / color_* 颜色、scale_x/y/z 线性尺度、alpha 直接透明度、
+     * qw/qx/qy/qz 四元数、rest_* 球谐。 */
+    var GS_ALIASES = {
+        dc: [
+            ['f_dc_0', 'f_dc_1', 'f_dc_2'],
+            ['dc_0', 'dc_1', 'dc_2'],
+            ['sh_dc_0', 'sh_dc_1', 'sh_dc_2']
+        ],
+        color: [
+            ['red', 'green', 'blue'],
+            ['r', 'g', 'b'],
+            ['diffuse_red', 'diffuse_green', 'diffuse_blue'],
+            ['color_r', 'color_g', 'color_b']
+        ],
+        scale: [
+            ['scale_0', 'scale_1', 'scale_2'],
+            ['scale_x', 'scale_y', 'scale_z'],
+            ['sx', 'sy', 'sz']
+        ],
+        rot: [
+            ['rot_0', 'rot_1', 'rot_2', 'rot_3'],
+            ['rot_w', 'rot_x', 'rot_y', 'rot_z'],
+            ['quat_w', 'quat_x', 'quat_y', 'quat_z'],
+            ['qw', 'qx', 'qy', 'qz']
+        ],
+        opacity: ['opacity', 'alpha'],
+        restPrefix: ['f_rest_', 'rest_']
+    };
+
+    function gsHas(v)
+    {
+        return v !== null && v !== undefined && v !== false && v !== -1;
+    }
+
+    function gsPick(find, names)
+    {
+        for (var i = 0; i < names.length; i++)
+        {
+            var v = find(names[i]);
+            if (gsHas(v)) { return { value: v, name: names[i] }; }
+        }
+        return null;
+    }
+
+    function gsPickSet(find, sets)
+    {
+        for (var s = 0; s < sets.length; s++)
+        {
+            var vals = [];
+            var ok = true;
+            for (var k = 0; k < sets[s].length; k++)
+            {
+                var v = find(sets[s][k]);
+                if (!gsHas(v)) { ok = false; break; }
+                vals.push(v);
+            }
+            if (ok) { return { values: vals, names: sets[s] }; }
+        }
+        return null;
+    }
+
+    function gsPlan(find)
+    {
+        var dc = gsPickSet(find, GS_ALIASES.dc);
+        var color = gsPickSet(find, GS_ALIASES.color);
+        var scale = gsPickSet(find, GS_ALIASES.scale);
+        var rot = gsPickSet(find, GS_ALIASES.rot);
+        var opacity = gsPick(find, GS_ALIASES.opacity);
+        var restPrefix = null;
+        for (var ri = 0; ri < GS_ALIASES.restPrefix.length; ri++)
+        {
+            if (gsHas(find(GS_ALIASES.restPrefix[ri] + '0')))
+            {
+                restPrefix = GS_ALIASES.restPrefix[ri];
+                break;
+            }
+        }
+        var is3dgs = !!((dc || color) && scale && rot && opacity);
+        return {
+            dc: dc,
+            color: color,
+            scale: scale,
+            rot: rot,
+            opacity: opacity,
+            restPrefix: restPrefix,
+            scaleLinear: !!(scale && scale.names[0] !== 'scale_0'),
+            opacityLinear: !!(opacity && opacity.name !== 'opacity'),
+            is3dgs: is3dgs
+        };
+    }
+
     async function parsePLY(file, opts, onProgress)
     {
         var headerLimit = Math.min(file.size, 256 * 1024);
@@ -695,6 +788,12 @@
             throw new Error('PLY 中没有 vertex 元素');
         }
 
+        if (head.format !== 'ascii' && head.format !== 'binary_little_endian' &&
+            head.format !== 'binary_big_endian')
+        {
+            throw new Error('不支持的 PLY format "' + head.format +
+                '"（支持 ascii / binary_little_endian / binary_big_endian）');
+        }
         if (head.format === 'ascii')
         {
             return parsePLYAscii(file, dataStart, vElem, fElem, opts, onProgress);
@@ -728,22 +827,16 @@
         var colors = null;
 
         var hasN = vNames.nx && vNames.ny && vNames.nz;
-        /* 颜色字段：规范 red/green/blue；兼容 r/g/b 与 MeshLab 的 diffuse_*。
-         * 按属性类型归一化（uchar/char → /255），不再用 >1.0 猜（uchar 值=1 会漏除）。 */
-        function colorProp(a, b, c)
-        {
-            return (vNames[a] && vNames[b] && vNames[c])
-                ? [vNames[a], vNames[b], vNames[c]] : null;
-        }
-        var cProps = colorProp('red', 'green', 'blue') ||
-                     colorProp('r', 'g', 'b') ||
-                     colorProp('diffuse_red', 'diffuse_green', 'diffuse_blue');
+        /* Gaussian PLY 变体统一走 gsPlan：标准 f_dc/opacity/scale/rot、
+         * color_* 颜色 + alpha、scale_x/y/z 线性尺度、qw/qx/qy/qz 四元数都可识别。 */
+        var plan = gsPlan(function (name) { return vNames[name] || null; });
+        var cProps = plan.color ? plan.color.values : null;
+        var dcProps = plan.dc ? plan.dc.values : null;
+        var scaleProps = plan.scale ? plan.scale.values : null;
+        var rotProps = plan.rot ? plan.rot.values : null;
+        var opProp = plan.opacity ? plan.opacity.value : null;
         var hasC = !!cProps;
-        /* 3DGS PLY：解析完整高斯属性（scale/rot/opacity/SH），供 GPU 协方差投影与球谐着色使用。 */
-        var dcProps = colorProp('f_dc_0', 'f_dc_1', 'f_dc_2');
-        var is3dgs = !hasC && !!dcProps && !!vNames.opacity &&
-            !!(vNames.scale_0 && vNames.scale_1 && vNames.scale_2) &&
-            !!(vNames.rot_0 && vNames.rot_1 && vNames.rot_2 && vNames.rot_3);
+        var is3dgs = plan.is3dgs;
         var SH_C0 = 0.28209479177387814;
         function shColor(v)
         {
@@ -754,6 +847,10 @@
         {
             var e = Math.exp(v);
             return e / (1 + e);
+        }
+        function normColor(v, t)
+        {
+            return (t === 'uchar' || t === 'char') ? v / 255 : v;
         }
         var splat = null;
         var fxSum = 0, fySum = 0, fzSum = 0, fwSum = 0;
@@ -766,14 +863,12 @@
                 sh: new Float32Array(totalV * 48)
             };
         }
-        var scaleProps = is3dgs ? [vNames.scale_0, vNames.scale_1, vNames.scale_2] : null;
-        var rotProps = is3dgs ? [vNames.rot_0, vNames.rot_1, vNames.rot_2, vNames.rot_3] : null;
         var restProps = [];
-        if (is3dgs)
+        if (is3dgs && plan.restPrefix)
         {
             for (var ri = 0; ri < 45; ri++)
             {
-                restProps.push(vNames['f_rest_' + ri] || null);
+                restProps.push(vNames[plan.restPrefix + ri] || null);
             }
         }
         if (hasN) { normals = new Float32Array(totalV * 3); }
@@ -806,28 +901,31 @@
                 normals[vi * 3 + 1] = plyReadValue(dv, base + vNames.ny.off, vNames.ny.type);
                 normals[vi * 3 + 2] = plyReadValue(dv, base + vNames.nz.off, vNames.nz.type);
             }
-            if (hasC)
+            if (hasC && !is3dgs)
             {
                 var r = plyReadValue(dv, base + cProps[0].off, cProps[0].type);
                 var g = plyReadValue(dv, base + cProps[1].off, cProps[1].type);
                 var b = plyReadValue(dv, base + cProps[2].off, cProps[2].type);
-                /* 按类型归一化：uchar/char 是 0~255，float/double 通常是 0~1。
-                 * 旧逻辑用 >1.0 猜，uchar 值=1 会漏除、值=0 之外的低值也错。 */
-                function normColor(v, t)
-                {
-                    return (t === 'uchar' || t === 'char') ? v / 255 : v;
-                }
                 colors[vi * 3] = normColor(r, cProps[0].type);
                 colors[vi * 3 + 1] = normColor(g, cProps[1].type);
                 colors[vi * 3 + 2] = normColor(b, cProps[2].type);
             }
             else if (is3dgs)
             {
-                colors[vi * 3] = shColor(plyReadValue(dv, base + dcProps[0].off, dcProps[0].type));
-                colors[vi * 3 + 1] = shColor(plyReadValue(dv, base + dcProps[1].off, dcProps[1].type));
-                colors[vi * 3 + 2] = shColor(plyReadValue(dv, base + dcProps[2].off, dcProps[2].type));
-
                 var shBase = vi * 48;
+                for (var sk = 0; sk < 3; sk++)
+                {
+                    var rawC = dcProps
+                        ? plyReadValue(dv, base + dcProps[sk].off, dcProps[sk].type)
+                        : normColor(plyReadValue(dv, base + cProps[sk].off, cProps[sk].type),
+                                    cProps[sk].type);
+                    var dcv = dcProps ? rawC : (rawC - 0.5) / SH_C0;
+                    colors[vi * 3 + sk] = dcProps ? shColor(rawC) : rawC;
+                    splat.sh[shBase + sk] = dcv;
+
+                    var sv = plyReadValue(dv, base + scaleProps[sk].off, scaleProps[sk].type);
+                    splat.scales[vi * 3 + sk] = plan.scaleLinear ? sv : Math.exp(sv);
+                }
                 var qx = plyReadValue(dv, base + rotProps[1].off, rotProps[1].type);
                 var qy = plyReadValue(dv, base + rotProps[2].off, rotProps[2].type);
                 var qz = plyReadValue(dv, base + rotProps[3].off, rotProps[3].type);
@@ -837,18 +935,14 @@
                 splat.rotations[vi * 4 + 1] = qy / ql;
                 splat.rotations[vi * 4 + 2] = qz / ql;
                 splat.rotations[vi * 4 + 3] = qw / ql;
-                for (var sk = 0; sk < 3; sk++)
-                {
-                    splat.scales[vi * 3 + sk] = Math.exp(
-                        plyReadValue(dv, base + scaleProps[sk].off, scaleProps[sk].type));
-                    splat.sh[shBase + sk] = plyReadValue(dv, base + dcProps[sk].off, dcProps[sk].type);
-                }
+
                 var maxScale = Math.max(splat.scales[vi * 3], splat.scales[vi * 3 + 1],
                     splat.scales[vi * 3 + 2]);
                 var wgt = 1 / (1 + maxScale);
                 fxSum += x * wgt; fySum += y * wgt; fzSum += z * wgt; fwSum += wgt;
-                splat.opacities[vi] = sigmoid(
-                    plyReadValue(dv, base + vNames.opacity.off, vNames.opacity.type));
+                var ov = plyReadValue(dv, base + opProp.off, opProp.type);
+                splat.opacities[vi] = plan.opacityLinear
+                    ? Math.max(0, Math.min(1, ov)) : sigmoid(ov);
                 for (var rk = 0; rk < 45; rk++)
                 {
                     if (restProps[rk])
@@ -975,22 +1069,16 @@
         var vnames = vElem.props.map(function (p) { return p.name; });
         var ix = vnames.indexOf('x'), iy = vnames.indexOf('y'), iz = vnames.indexOf('z');
 
-        /* 顶点色：规范 red/green/blue；兼容 r/g/b 与 MeshLab 的 diffuse_*。 */
-        function findColor(a, b, c)
+        /* ASCII 与 binary 使用同一套 Gaussian PLY 变体识别规则。 */
+        var plan = gsPlan(function (name)
         {
-            var ia = vnames.indexOf(a), ib2 = vnames.indexOf(b), ic = vnames.indexOf(c);
-            return (ia >= 0 && ib2 >= 0 && ic >= 0) ? [ia, ib2, ic] : null;
-        }
-        var cIdx = findColor('red', 'green', 'blue') ||
-                   findColor('r', 'g', 'b') ||
-                   findColor('diffuse_red', 'diffuse_green', 'diffuse_blue');
+            var idx = vnames.indexOf(name);
+            return idx >= 0 ? idx : null;
+        });
+        var cIdx = plan.color ? plan.color.values : null;
+        var dcIdx = plan.dc ? plan.dc.values : null;
         var hasC = !!cIdx;
-        var dcIdx = findColor('f_dc_0', 'f_dc_1', 'f_dc_2');
-        /* ASCII 分支与 binary 分支字段语义一致：按 f_dc/f_rest/scale/rot/opacity 解析。 */
-        var is3dgs = !hasC && !!dcIdx && vnames.indexOf('opacity') >= 0 &&
-            vnames.indexOf('scale_0') >= 0 && vnames.indexOf('scale_1') >= 0 && vnames.indexOf('scale_2') >= 0 &&
-            vnames.indexOf('rot_0') >= 0 && vnames.indexOf('rot_1') >= 0 &&
-            vnames.indexOf('rot_2') >= 0 && vnames.indexOf('rot_3') >= 0;
+        var is3dgs = plan.is3dgs;
         var SH_C0 = 0.28209479177387814;
         function shColor(v)
         {
@@ -1014,10 +1102,13 @@
                 opacities: new Float32Array(vElem.count),
                 sh: new Float32Array(vElem.count * 48)
             };
-            scaleIdx = [vnames.indexOf('scale_0'), vnames.indexOf('scale_1'), vnames.indexOf('scale_2')];
-            rotIdx = [vnames.indexOf('rot_0'), vnames.indexOf('rot_1'), vnames.indexOf('rot_2'), vnames.indexOf('rot_3')];
-            opIdx = vnames.indexOf('opacity');
-            for (var ari = 0; ari < 45; ari++) { restIdx.push(vnames.indexOf('f_rest_' + ari)); }
+            scaleIdx = plan.scale.values;
+            rotIdx = plan.rot.values;
+            opIdx = plan.opacity.value;
+            for (var ari = 0; ari < 45; ari++)
+            {
+                restIdx.push(plan.restPrefix ? vnames.indexOf(plan.restPrefix + ari) : -1);
+            }
         }
         /* uchar/char 类型的颜色分量需要 /255 */
         var cScale = cIdx ? ((vElem.props[cIdx[0]].type === 'uchar' ||
@@ -1055,19 +1146,25 @@
                         if (y > bbox.max[1]) { bbox.max[1] = y; }
                         if (z > bbox.max[2]) { bbox.max[2] = z; }
 
-                        if (hasC && n > cIdx[0] && n > cIdx[1] && n > cIdx[2])
+                        if (hasC && !is3dgs && n > cIdx[0] && n > cIdx[1] && n > cIdx[2])
                         {
                             colors[seen * 3] = numBuf[cIdx[0]] * cScale;
                             colors[seen * 3 + 1] = numBuf[cIdx[1]] * cScale;
                             colors[seen * 3 + 2] = numBuf[cIdx[2]] * cScale;
                         }
-                        else if (is3dgs && n > dcIdx[0] && n > dcIdx[1] && n > dcIdx[2])
+                        else if (is3dgs)
                         {
-                            colors[seen * 3] = shColor(numBuf[dcIdx[0]]);
-                            colors[seen * 3 + 1] = shColor(numBuf[dcIdx[1]]);
-                            colors[seen * 3 + 2] = shColor(numBuf[dcIdx[2]]);
-
                             var ash = seen * 48;
+                            for (var ask = 0; ask < 3; ask++)
+                            {
+                                var rawC = dcIdx
+                                    ? numBuf[dcIdx[ask]] : numBuf[cIdx[ask]] * cScale;
+                                var dcv = dcIdx ? rawC : (rawC - 0.5) / SH_C0;
+                                colors[seen * 3 + ask] = dcIdx ? shColor(rawC) : rawC;
+                                splat.sh[ash + ask] = dcv;
+                                var av = numBuf[scaleIdx[ask]];
+                                splat.scales[seen * 3 + ask] = plan.scaleLinear ? av : Math.exp(av);
+                            }
                             var aqx = numBuf[rotIdx[1]], aqy = numBuf[rotIdx[2]],
                                 aqz = numBuf[rotIdx[3]], aqw = numBuf[rotIdx[0]];
                             var aql = Math.sqrt(aqx * aqx + aqy * aqy + aqz * aqz + aqw * aqw) || 1;
@@ -1075,16 +1172,13 @@
                             splat.rotations[seen * 4 + 1] = aqy / aql;
                             splat.rotations[seen * 4 + 2] = aqz / aql;
                             splat.rotations[seen * 4 + 3] = aqw / aql;
-                            for (var ask = 0; ask < 3; ask++)
-                            {
-                                splat.scales[seen * 3 + ask] = Math.exp(numBuf[scaleIdx[ask]]);
-                                splat.sh[ash + ask] = numBuf[dcIdx[ask]];
-                            }
                             var amax = Math.max(splat.scales[seen * 3], splat.scales[seen * 3 + 1],
                                 splat.scales[seen * 3 + 2]);
                             var aw = 1 / (1 + amax);
                             fxSum += x * aw; fySum += y * aw; fzSum += z * aw; fwSum += aw;
-                            if (opIdx >= 0) { splat.opacities[seen] = sigmoid(numBuf[opIdx]); }
+                            var aov = numBuf[opIdx];
+                            splat.opacities[seen] = plan.opacityLinear
+                                ? Math.max(0, Math.min(1, aov)) : sigmoid(aov);
                             for (var ark = 0; ark < 45; ark++)
                             {
                                 if (restIdx[ark] >= 0) { splat.sh[ash + 3 + ark] = numBuf[restIdx[ark]]; }
@@ -2327,9 +2421,10 @@
 
     /* ---------------- 入口 ---------------- */
 
-    /* 扩展名 → 解析器。用表而不是 if 链，新增格式只加一行 */
+    /* 扩展名 → 解析器。用表而不是 if 链，新增格式只加一行。
+     * 3DGS 结果同样走 ply，解析阶段按 f_dc / opacity / scale / rot 字段自动识别。 */
     var KIND_BY_EXT = {
-        stl: 'stl', obj: 'obj', ply: 'ply', off: 'off',
+        stl: 'stl', obj: 'obj', ply: 'ply', splat: 'splat', off: 'off',
         pcd: 'pcd', glb: 'glb', gltf: 'gltf',
         txt: 'points', xyz: 'points', csv: 'points', asc: 'points',
         pts: 'points', dat: 'points', ptx: 'points'
@@ -2349,7 +2444,8 @@
         las: 'LAS 暂不支持，请先转换为 PCD 或 XYZ',
         laz: 'LAZ 是压缩 LAS，请先解压并转换为 PCD 或 XYZ',
         e57: 'E57 暂不支持，请先转换为 PCD 或 XYZ',
-        wrl: 'VRML 暂不支持，请导出为 OBJ'
+        wrl: 'VRML 暂不支持，请导出为 OBJ',
+        ksplat: '3DGS .ksplat 暂不支持，请导出为 Gaussian PLY 或 .splat'
     };
 
     function isLikelyText(str)
@@ -2369,7 +2465,7 @@
         var ext = extOf(file.name);
         var head = ext ? ('不支持的格式 .' + ext) : '无法识别的文件格式';
         var hint = UNSUPPORTED_HINT[ext];
-        return head + '（当前支持 STL / OBJ / PLY / OFF / GLB / glTF / PCD / 点云文本）' +
+        return head + '（当前支持 STL / OBJ / PLY / OFF / GLB / glTF / PCD / 点云文本 / 3DGS Gaussian PLY / .splat）' +
             (hint ? '：' + hint : '');
     }
 
@@ -2479,6 +2575,91 @@
         };
     }
 
+    /* .splat：无头定长二进制，32 字节/高斯。
+     * 布局（little-endian）：x/y/z float32、scale_x/y/z float32（线性尺度）、
+     * color_r/g/b/opacity uint8、rot_w/x/y/z uint8（(b-128)/128 后归一化）。
+     * 只有 0 阶颜色：把 RGB 反算成 DC 球谐系数，高阶 SH 保持 0。 */
+    async function parseSPLAT(file, opts, onProgress)
+    {
+        var SIZE = 32;
+        if (!file.size || file.size % SIZE !== 0)
+        {
+            throw new Error('.splat 文件大小必须是 32 字节的整数倍');
+        }
+        var n = Math.floor(file.size / SIZE);
+        var buf = await readSlice(file, 0, file.size);
+        var dv = new DataView(buf);
+        var SH_C0 = 0.28209479177387814;
+
+        var positions = new Float32Array(n * 3);
+        var scales = new Float32Array(n * 3);
+        var rotations = new Float32Array(n * 4);
+        var opacities = new Float32Array(n);
+        var sh = new Float32Array(n * 48);
+        var colors = new Float32Array(n * 3);
+        var bbox = global.MV.math.BBox.empty();
+        var fxSum = 0, fySum = 0, fzSum = 0, fwSum = 0;
+
+        for (var i = 0; i < n; i++)
+        {
+            var off = i * SIZE;
+            var x = dv.getFloat32(off, true);
+            var y = dv.getFloat32(off + 4, true);
+            var z = dv.getFloat32(off + 8, true);
+            positions[i * 3] = x;
+            positions[i * 3 + 1] = y;
+            positions[i * 3 + 2] = z;
+            if (x < bbox.min[0]) { bbox.min[0] = x; }
+            if (y < bbox.min[1]) { bbox.min[1] = y; }
+            if (z < bbox.min[2]) { bbox.min[2] = z; }
+            if (x > bbox.max[0]) { bbox.max[0] = x; }
+            if (y > bbox.max[1]) { bbox.max[1] = y; }
+            if (z > bbox.max[2]) { bbox.max[2] = z; }
+
+            for (var k = 0; k < 3; k++)
+            {
+                scales[i * 3 + k] = dv.getFloat32(off + 12 + k * 4, true);
+                var c = dv.getUint8(off + 24 + k) / 255;
+                colors[i * 3 + k] = c;
+                sh[i * 48 + k] = (c - 0.5) / SH_C0;
+            }
+            opacities[i] = dv.getUint8(off + 27) / 255;
+
+            var qw = (dv.getUint8(off + 28) - 128) / 128;
+            var qx = (dv.getUint8(off + 29) - 128) / 128;
+            var qy = (dv.getUint8(off + 30) - 128) / 128;
+            var qz = (dv.getUint8(off + 31) - 128) / 128;
+            var ql = Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) || 1;
+            rotations[i * 4] = qw / ql;
+            rotations[i * 4 + 1] = qx / ql;
+            rotations[i * 4 + 2] = qy / ql;
+            rotations[i * 4 + 3] = qz / ql;
+
+            var maxScale = Math.max(scales[i * 3], scales[i * 3 + 1], scales[i * 3 + 2]);
+            var wgt = 1 / (1 + maxScale);
+            fxSum += x * wgt; fySum += y * wgt; fzSum += z * wgt; fwSum += wgt;
+        }
+        var focal = fwSum > 0 ? [fxSum / fwSum, fySum / fwSum, fzSum / fwSum] : null;
+
+        return {
+            kind: 'points',
+            positions: positions,
+            count: n,
+            colors: colors,
+            splat: {
+                scales: scales,
+                rotations: rotations,
+                opacities: opacities,
+                sh: sh,
+                focalPoint: focal
+            },
+            tags: null,
+            bbox: bbox,
+            format: 'SPLAT(3DGS)',
+            note: '3DGS .splat；仅 0 阶颜色，无高阶 SH'
+        };
+    }
+
     async function loadFile(file, opts, onProgress, confirmColumns)
     {
         var o = opts || {};
@@ -2488,6 +2669,7 @@
         if (kind === 'stl') { res = await parseSTL(file, o, onProgress); }
         else if (kind === 'obj') { res = await parseOBJ(file, o, onProgress); }
         else if (kind === 'ply') { res = await parsePLY(file, o, onProgress); }
+        else if (kind === 'splat') { res = await parseSPLAT(file, o, onProgress); }
         else if (kind === 'off') { res = await parseOFF(file, o, onProgress); }
         else if (kind === 'pcd') { res = await parsePCD(file, o, onProgress); }
         else if (kind === 'glb') { res = await parseGLTF(file, o, onProgress, true); }
@@ -2617,6 +2799,12 @@
         {
             kind = 'mesh';                 // 保守按 mesh 估（字节/面更大）
             count = Math.floor(size / 60);
+        }
+        else if (ext === 'splat')
+        {
+            kind = 'points';
+            count = Math.floor(size / 32);
+            note = '按 .splat 32 字节/高斯估算';
         }
         else if (ext === 'off')
         {

@@ -5143,7 +5143,7 @@
             }
             if (!layer)
             {
-                say('请先导入要裁剪的网格或点云');
+                say('请先导入要裁剪的网格 / 点云 / 3DGS');
                 mode = null;
                 syncButtons();
                 return;
@@ -5519,14 +5519,16 @@
                 setOverlayInteractive(false);
                 syncButtons();
 
-                var segCount = res.seg.positions.length / 3;
-                var remCount = res.rem.positions.length / 3;
-                say('预览：选区 ' + (res.seg.kind === 'mesh'
-                    ? (segCount / 3).toFixed(0) + ' 面'
-                    : segCount + ' 点') +
-                    '，剩余 ' + (res.seg.kind === 'mesh'
-                        ? (remCount / 3).toFixed(0) + ' 面'
-                        : remCount + ' 点') +
+                var segUnit = res.seg.kind === 'mesh' ? ' 面'
+                    : (res.seg.splat ? ' 高斯' : ' 点');
+                var remUnit = res.rem.kind === 'mesh' ? ' 面'
+                    : (res.rem.splat ? ' 高斯' : ' 点');
+                var segCount = res.seg.kind === 'mesh'
+                    ? res.seg.positions.length / 9 : res.seg.positions.length / 3;
+                var remCount = res.rem.kind === 'mesh'
+                    ? res.rem.positions.length / 9 : res.rem.positions.length / 3;
+                say('预览：选区 ' + segCount.toFixed(0) + segUnit +
+                    '，剩余 ' + remCount.toFixed(0) + remUnit +
                     ' — 点「应用拆分」生成图层');
             });
         }
@@ -5547,6 +5549,16 @@
                 count: (n1 + n2) / 9,
                 format: a.format || b.format || 'MESH'
             };
+        }
+
+        /* 连续裁剪的分段合并：mesh 走 soup 拼接，点云/3DGS 走属性级合并。 */
+        function concatSeg(a, b)
+        {
+            if (!a) { return b; }
+            if (!b) { return a; }
+            return (a.kind === 'mesh' || b.kind === 'mesh')
+                ? concatMesh(a, b)
+                : mergeData([a, b]);
         }
 
         /* 拓扑级合并：把多个同类 data 合成一个 data 对象。
@@ -5588,9 +5600,12 @@
                 return { verts: d.positions, idx: eidx };
             }
 
+            var isGS = kind === 'points' && list.every(function (d)
+                { return !!(d && d.splat); });
             var out = {
                 kind: kind,
-                format: kind === 'mesh' ? 'MESH' : 'POINTS',
+                format: kind === 'mesh' ? 'MESH'
+                    : (isGS ? (list[0].format || 'PLY(3DGS)') : 'POINTS'),
                 merged: true
             };
 
@@ -5678,6 +5693,52 @@
             {
                 concatAttr('normals', 3);
                 concatAttr('colors', 3);
+
+                /* 3DGS：高斯属性必须随点序拼接，否则追加/撤销后仍是普通点云。 */
+                if (isGS)
+                {
+                    function concatSplat(name)
+                    {
+                        var arrs = [], need = 0;
+                        for (var sa = 0; sa < list.length; sa++)
+                        {
+                            var arr = list[sa].splat && list[sa].splat[name];
+                            if (!arr) { return null; }
+                            arrs.push(arr);
+                            need += arr.length;
+                        }
+                        var merged = new Float32Array(need);
+                        var off = 0;
+                        for (var sb = 0; sb < arrs.length; sb++)
+                        {
+                            merged.set(arrs[sb], off);
+                            off += arrs[sb].length;
+                        }
+                        return merged;
+                    }
+                    var gs = {
+                        scales: concatSplat('scales'),
+                        rotations: concatSplat('rotations'),
+                        opacities: concatSplat('opacities'),
+                        sh: concatSplat('sh')
+                    };
+                    if (gs.scales && gs.rotations && gs.opacities && gs.sh)
+                    {
+                        var fx = 0, fy = 0, fz = 0, fw = 0;
+                        for (var fi = 0; fi < out.count; fi++)
+                        {
+                            var ms = Math.max(gs.scales[fi * 3], gs.scales[fi * 3 + 1],
+                                gs.scales[fi * 3 + 2]);
+                            var wt = 1 / (1 + ms);
+                            fx += posP[fi * 3] * wt;
+                            fy += posP[fi * 3 + 1] * wt;
+                            fz += posP[fi * 3 + 2] * wt;
+                            fw += wt;
+                        }
+                        if (fw > 0) { gs.focalPoint = [fx / fw, fy / fw, fz / fw]; }
+                        out.splat = gs;
+                    }
+                }
             }
 
             /* tags：按点序（长度 = 顶点数），仅点云 */
@@ -5805,9 +5866,9 @@
                 say('请先框选一块，再点「继续裁剪」');
                 return;
             }
-            if (preview.layer.kind !== 'mesh')
+            if (preview.layer.kind !== 'mesh' && preview.layer.kind !== 'points')
             {
-                say('点云暂不支持追加选区，请应用后重新框选');
+                say('该图层类型暂不支持追加选区');
                 return;
             }
 
@@ -5839,10 +5900,9 @@
                 return;
             }
 
-            var pseudo = {
-                kind: 'mesh',
-                data: { positions: preview.rem.positions, format: preview.layer.data.format }
-            };
+            /* 对剩余部分继续裁剪：直接使用当前预览的剩余 data，
+             * 网格 / 点云 / 3DGS 各自的配套属性都随 rem 一起传递。 */
+            var pseudo = { kind: preview.layer.kind, data: preview.rem };
             var seq = ++clipSeq;
             say('正在计算追加选区…');
 
@@ -5858,7 +5918,14 @@
                     return;
                 }
 
-                preview.seg = concatMesh(preview.seg, r.seg);
+                var merged = concatSeg(preview.seg, r.seg);
+                if (!merged)
+                {
+                    say('追加失败：两次裁剪结果类型不一致');
+                    syncButtons();
+                    return;
+                }
+                preview.seg = merged;
                 preview.rem = r.rem;
                 preview.regions.push(pieces);
 
@@ -5866,8 +5933,13 @@
                 clearShape();
                 setOverlayInteractive(false);
                 syncButtons();
-                say('已追加：选区 ' + (preview.seg.positions.length / 9).toFixed(0) +
-                    ' 面（' + preview.regions.length + ' 块）');
+                var unit = preview.seg.kind === 'mesh' ? ' 面'
+                    : (preview.seg.splat ? ' 高斯' : ' 点');
+                var n = preview.seg.kind === 'mesh'
+                    ? preview.seg.positions.length / 9
+                    : preview.seg.positions.length / 3;
+                say('已追加：选区 ' + n.toFixed(0) + unit +
+                    '（' + preview.regions.length + ' 块）');
             });
         }
 
@@ -5886,11 +5958,17 @@
             var seg = null;
             var srcD = layer.data;
             var rem = {
+                kind: srcD.kind || (layer.kind === 'mesh' ? 'mesh' : 'points'),
                 positions: srcD.uniqVerts || srcD.positions,
                 remap: srcD.remap || null,
                 count: srcD.count,
                 vertCount: srcD.vertCount,
-                format: srcD.format
+                format: srcD.format,
+                normals: srcD.normals || null,
+                tags: srcD.tags || null,
+                colors: srcD.colors || null,
+                scalars: srcD.scalars || null,
+                splat: srcD.splat || null
             };
             var regions = preview.regions.slice();
             var seq = ++clipSeq;
@@ -5915,19 +5993,21 @@
                     preview.rem = rem;
                     refreshPreviewVisual();
                     syncButtons();
+                    var unit = seg.kind === 'mesh' ? ' 面'
+                        : (seg.splat ? ' 高斯' : ' 点');
+                    var n = seg.kind === 'mesh'
+                        ? seg.positions.length / 9
+                        : seg.positions.length / 3;
                     say('已撤销一步，剩 ' + regions.length + ' 块 · ' +
-                        (seg.positions.length / 9).toFixed(0) + ' 面');
+                        n.toFixed(0) + unit);
                     return;
                 }
 
-                splitLayerAsync({
-                    kind: 'mesh',
-                    data: { positions: rem.positions, remap: rem.remap || null,
-                        count: rem.count || 0, format: layer.data.format }
-                }, [regions[i]], seq).then(function (r)
+                splitLayerAsync({ kind: layer.kind, data: rem }, [regions[i]], seq)
+                    .then(function (r)
                 {
                     if (!r || seq !== clipSeq) { return; }
-                    seg = seg ? concatMesh(seg, r.seg) : r.seg;
+                    seg = seg ? concatSeg(seg, r.seg) : r.seg;
                     rem = r.rem;
                     step(i + 1);
                 });
@@ -6468,6 +6548,7 @@
             {
                 sc.positions = new Float32Array(d.positions);
                 sc.count = d.count || Math.floor(sc.positions.length / 3);
+                sc.format = d.format || null;
                 if (d.normals) { sc.normals = new Float32Array(d.normals); }
                 if (d.tags) { sc.tags = new Float32Array(d.tags); }
                 if (d.colors) { sc.colors = new Float32Array(d.colors); }
@@ -6480,10 +6561,30 @@
                         return o;
                     });
                 }
+                if (d.splat)
+                {
+                    var sp = d.splat;
+                    sc.splat = {
+                        scales: new Float32Array(sp.scales),
+                        rotations: new Float32Array(sp.rotations),
+                        opacities: new Float32Array(sp.opacities),
+                        sh: new Float32Array(sp.sh)
+                    };
+                }
                 transfers.push(sc.positions.buffer);
                 if (sc.normals) { transfers.push(sc.normals.buffer); }
                 if (sc.tags) { transfers.push(sc.tags.buffer); }
                 if (sc.colors) { transfers.push(sc.colors.buffer); }
+                if (sc.splat)
+                {
+                    ['scales', 'rotations', 'opacities', 'sh'].forEach(function (key)
+                    {
+                        if (sc.splat[key] && sc.splat[key].buffer)
+                        {
+                            transfers.push(sc.splat[key].buffer);
+                        }
+                    });
+                }
             }
             return { scene: sc, transfers: transfers };
         }

@@ -71,7 +71,7 @@ PORT = int(os.environ.get('HOLEOPT_PORT', '8790'))
 TIMEOUT = int(os.environ.get('HOLEOPT_TIMEOUT', '1800'))   # 秒
 
 # 允许通过 /file 回读的扩展名（与前端 <input accept> 对齐）
-VIEW_EXT = ('.stl', '.obj', '.ply', '.txt', '.xyz', '.csv', '.asc', '.pts')
+VIEW_EXT = ('.stl', '.obj', '.ply', '.splat', '.txt', '.xyz', '.csv', '.asc', '.pts')
 
 
 def servable_path(raw):
