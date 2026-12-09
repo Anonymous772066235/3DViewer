@@ -6551,7 +6551,7 @@
             var name = document.createElement('span');
             name.className = 'pick-name';
             name.textContent = 'P' + (i + 1) + '  ' + h.layer.name +
-                (h.layer.kind === 'mesh' ? ' · 网格' : ' · 点云');
+                (h.layer.kind === 'mesh' ? ' · 网格' : (h.splat ? ' · 3DGS' : ' · 点云'));
             title.appendChild(name);
 
             if (inCalc)
@@ -6574,10 +6574,56 @@
                 cols += '<span class="par">)</span>';
                 return '<div class="pk-vecline"><span class="pk-k">' + label + '</span>' + cols + '</div>';
             }
+            /* 四元数放最后一行：标签完整、括号与其它向量行对齐，
+             * 四个数值等距紧凑分布，逗号跟随数值，不与三列向量逐列对齐。 */
+            function quatHTML(label, vals, dp)
+            {
+                var items = '<span class="par">(</span>';
+                for (var q = 0; q < vals.length; q++)
+                {
+                    items += '<span class="n">' + vals[q].toFixed(dp) +
+                        (q < vals.length - 1 ? ',' : '') + '</span>';
+                }
+                items += '<span class="par">)</span>';
+                return '<div class="pk-line quat-line"><span class="pk-k">' + label +
+                    '</span><span class="pk-val quat-val">' + items + '</span></div>';
+            }
+            function singleHTML(label, val)
+            {
+                return '<div class="pk-line"><span class="pk-k">' + label + '</span>' +
+                    '<span class="pk-val">' + val + '</span></div>';
+            }
+            /* 索引统一显示为「索引」；3DGS 的不透明度紧跟索引，四元数放最后。 */
+            if (h.splat)
+            {
+                if (typeof h.index === 'number' && h.index >= 0)
+                {
+                    lines += singleHTML('索引', '#' + h.index);
+                }
+                if (typeof h.splat.opacity === 'number')
+                {
+                    lines += singleHTML('不透明度', h.splat.opacity.toFixed(4));
+                }
+                if (h.center) { lines += vecHTML('椭球中心', h.center, 3); }
+            }
+            else if (h.layer.kind === 'mesh' && typeof h.tri === 'number' && h.tri >= 0)
+            {
+                lines += singleHTML('索引', '#' + h.tri);
+            }
+            else if (typeof h.index === 'number' && h.index >= 0)
+            {
+                lines += singleHTML('索引', '#' + h.index);
+            }
             lines += vecHTML('坐标', h.pos, 3);
             if (h.normal)
             {
                 lines += vecHTML('法向', h.normal, 6);
+            }
+            if (h.splat)
+            {
+                if (h.splat.scales) { lines += vecHTML('椭球尺度', h.splat.scales, 4); }
+                if (h.splat.color) { lines += vecHTML('基色', h.splat.color, 3); }
+                if (h.splat.rotations) { lines += quatHTML('四元数', h.splat.rotations, 4); }
             }
             if (h.tag !== null && h.tag !== undefined)
             {

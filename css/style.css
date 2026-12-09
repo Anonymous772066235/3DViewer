@@ -1406,12 +1406,18 @@ button.danger:hover {
 /* 单值行（标签 / 标量） */
 .pk-line {
     display: grid;
-    grid-template-columns: 30px auto;
+    grid-template-columns: 48px auto;
     align-items: baseline;
     column-gap: 6px;
     padding: 1px 0;
 }
-.pk-k { color: var(--dim); font-size: 10px; }
+.pk-k {
+    color: var(--dim);
+    font-size: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .pk-val {
     font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
     font-variant-numeric: tabular-nums;
@@ -1422,7 +1428,7 @@ button.danger:hover {
 /* 向量行（坐标 / 法向）：固定 8 列网格，多行严格对齐 */
 .pk-vecline {
     display: grid;
-    grid-template-columns: 30px .8em 9ch .7em 9ch .7em 9ch .8em;
+    grid-template-columns: 48px .8em 9ch .7em 9ch .7em 9ch .8em;
     align-items: baseline;
     column-gap: 1px;
     padding: 1px 0;
@@ -1434,6 +1440,27 @@ button.danger:hover {
 .pk-vecline .par,
 .pk-vecline .sep { color: var(--dim); font-weight: 600; text-align: center; }
 .pk-vecline .n { text-align: right; overflow: hidden; }
+/* 四元数：标签完整显示，括号与其它向量行对齐；
+ * 四个数值等距紧凑分布，逗号跟随数值不与三列向量逐列对齐。 */
+.quat-line {
+    grid-template-columns: 48px auto;
+    column-gap: 1px;
+}
+.quat-line .pk-k {
+    overflow: visible;
+    text-overflow: clip;
+}
+.quat-val {
+    display: flex;
+    justify-content: space-between;
+    width: calc(27ch + 3em + 3px);
+    white-space: nowrap;
+    font-family: ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    color: var(--text);
+}
+.quat-val .par { color: var(--dim); font-weight: 600; }
 
 /* 列表区：占据剩余高度并内部滚动，新点自动滚到底（见 ui.js） */
 #pick-list {

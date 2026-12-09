@@ -6917,7 +6917,8 @@
                     return;
                 }
                 self.pickPoints = self.pickPoints || [];
-                /* 不限个数：边长 / 角度取最近几个点计算，其余照样在信息栏列出坐标。 */
+                /* 不限个数：边长 / 角度取最近几个点计算，其余照样在信息栏列出坐标。
+                 * 网格命中已由 pickScene 带回 tri（0 基面片索引），渲染清单时直接展示。 */
                 self.pickPoints.push(hit);
                 hooks.renderPickBar(self.pickPoints, true);
                 hooks.notify('已拾取 ' + self.pickPoints.length + ' 个点（Esc 退出）');

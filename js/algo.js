@@ -371,6 +371,128 @@
         return out;
     }
 
+    /* 3DGS 拾取：射线与高斯椭球求交。
+     * 内部旋转按 x/y/z/w 存储；转到椭球局部空间后即射线与单位球求交。 */
+    function quatRotate(q, v, inverse)
+    {
+        var x = q[0], y = q[1], z = q[2], w = q[3];
+        var ql = Math.sqrt(x * x + y * y + z * z + w * w) || 1;
+        x /= ql; y /= ql; z /= ql; w /= ql;
+        if (inverse) { x = -x; y = -y; z = -z; }
+        var tx = 2 * (y * v[2] - z * v[1]);
+        var ty = 2 * (z * v[0] - x * v[2]);
+        var tz = 2 * (x * v[1] - y * v[0]);
+        return [
+            v[0] + w * tx + (y * tz - z * ty),
+            v[1] + w * ty + (z * tx - x * tz),
+            v[2] + w * tz + (x * ty - y * tx)
+        ];
+    }
+
+    function pickSplat(eye, dir, pos, count, splat, shape, grid)
+    {
+        if (!splat || !splat.scales || !splat.rotations || !count) { return null; }
+        var sx3 = splat.scales, qr = splat.rotations, op = splat.opacities;
+        var pad = (shape && shape.core > 0) ? shape.core : 0;
+
+        if (!(splat.maxScale >= 0))
+        {
+            var ms = 0;
+            for (var mi = 0; mi < count; mi++)
+            {
+                var a0 = sx3[mi * 3], a1 = sx3[mi * 3 + 1], a2 = sx3[mi * 3 + 2];
+                if (a0 > ms) { ms = a0; }
+                if (a1 > ms) { ms = a1; }
+                if (a2 > ms) { ms = a2; }
+            }
+            splat.maxScale = ms;
+        }
+
+        var bestT = Infinity, bestI = -1, bestLocal = null;
+        function test(pi)
+        {
+            var cx = pos[pi * 3], cy = pos[pi * 3 + 1], cz = pos[pi * 3 + 2];
+            var q = [qr[pi * 4], qr[pi * 4 + 1], qr[pi * 4 + 2], qr[pi * 4 + 3]];
+            var sx = Math.max(1e-6, sx3[pi * 3] + pad);
+            var sy = Math.max(1e-6, sx3[pi * 3 + 1] + pad);
+            var sz = Math.max(1e-6, sx3[pi * 3 + 2] + pad);
+
+            var o = quatRotate(q, [eye[0] - cx, eye[1] - cy, eye[2] - cz], true);
+            var d = quatRotate(q, dir, true);
+            o[0] /= sx; o[1] /= sy; o[2] /= sz;
+            d[0] /= sx; d[1] /= sy; d[2] /= sz;
+            var A = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if (A < 1e-12) { return; }
+            var B = 2 * (o[0] * d[0] + o[1] * d[1] + o[2] * d[2]);
+            var C = o[0] * o[0] + o[1] * o[1] + o[2] * o[2] - 1;
+            var disc = B * B - 4 * A * C;
+            if (disc < 0) { return; }
+            var sq = Math.sqrt(disc);
+            var t = (-B - sq) / (2 * A);
+            if (t < 1e-6) { t = (-B + sq) / (2 * A); }
+            if (t < 1e-6 || t >= bestT) { return; }
+            bestT = t; bestI = pi;
+            bestLocal = [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+        }
+
+        if (count >= PICK_GRID_MIN_POINTS && grid)
+        {
+            var radius = splat.maxScale + pad;
+            var cells = grid.offsets.length - 1;
+            for (var k = 0; k < cells; k++)
+            {
+                var o6 = k * 6;
+                if (grid.offsets[k] === grid.offsets[k + 1]) { continue; }
+                if (!rayAabb(eye[0], eye[1], eye[2], dir[0], dir[1], dir[2],
+                        grid.box[o6] - radius, grid.box[o6 + 1] - radius, grid.box[o6 + 2] - radius,
+                        grid.box[o6 + 3] + radius, grid.box[o6 + 4] + radius, grid.box[o6 + 5] + radius))
+                {
+                    continue;
+                }
+                for (var q = grid.offsets[k]; q < grid.offsets[k + 1]; q++) { test(grid.pointIds[q]); }
+            }
+        }
+        else
+        {
+            for (var p = 0; p < count; p++) { test(p); }
+        }
+        if (bestI < 0) { return null; }
+
+        var ci = bestI * 4;
+        var qb = [qr[ci], qr[ci + 1], qr[ci + 2], qr[ci + 3]];
+        var nrm = quatRotate(qb,
+            [bestLocal[0] / Math.max(1e-6, sx3[bestI * 3] + pad),
+             bestLocal[1] / Math.max(1e-6, sx3[bestI * 3 + 1] + pad),
+             bestLocal[2] / Math.max(1e-6, sx3[bestI * 3 + 2] + pad)], false);
+        var nl = Math.sqrt(nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]) || 1;
+        var opacity = op ? op[bestI] : 1;
+        var base = bestI * 48;
+        var SH_C0 = 0.28209479177387814;
+        function dcColor(k)
+        {
+            var v = splat.sh ? splat.sh[base + k] : 0;
+            var c = 0.5 + SH_C0 * v;
+            return c < 0 ? 0 : (c > 1 ? 1 : c);
+        }
+
+        return {
+            t: bestT,
+            index: bestI,
+            pos: [eye[0] + dir[0] * bestT, eye[1] + dir[1] * bestT, eye[2] + dir[2] * bestT],
+            center: [pos[bestI * 3], pos[bestI * 3 + 1], pos[bestI * 3 + 2]],
+            normal: [nrm[0] / nl, nrm[1] / nl, nrm[2] / nl],
+            splat: {
+                scales: [sx3[bestI * 3], sx3[bestI * 3 + 1], sx3[bestI * 3 + 2]],
+                rotations: [qb[0], qb[1], qb[2], qb[3]],
+                opacity: opacity,
+                color: [dcColor(0), dcColor(1), dcColor(2)]
+            },
+            tag: null,
+            scalars: null,
+            tri: -1
+        };
+    }
+
     function pickScene(eye, dir, layers, scenes)
     {
         var bestT = Infinity, best = null;
@@ -386,7 +508,20 @@
                 if (hit && hit.t > 0 && hit.t < bestT)
                 {
                     bestT = hit.t;
+                    /* tri 是该层的 0 基面片索引，供拾取清单显示。 */
                     best = { layerId: req.id, pos: hit.pos, normal: hit.normal, tri: hit.tri };
+                }
+            }
+            else if (sc.splat)
+            {
+                /* 3DGS：按高斯椭球求交，命中带回索引、中心点与椭球属性。 */
+                hit = pickSplat(eye, dir, sc.positions, sc.count, sc.splat,
+                    req.shape, sc.pointGrid);
+                if (hit && hit.t < bestT)
+                {
+                    bestT = hit.t;
+                    best = hit;
+                    best.layerId = req.id;
                 }
             }
             else

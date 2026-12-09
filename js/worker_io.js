@@ -2630,10 +2630,11 @@
             var qy = (dv.getUint8(off + 30) - 128) / 128;
             var qz = (dv.getUint8(off + 31) - 128) / 128;
             var ql = Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz) || 1;
-            rotations[i * 4] = qw / ql;
-            rotations[i * 4 + 1] = qx / ql;
-            rotations[i * 4 + 2] = qy / ql;
-            rotations[i * 4 + 3] = qz / ql;
+            /* 内部统一按 x/y/z/w 存储，与 Gaussian PLY 及 SPLAT_VS 一致。 */
+            rotations[i * 4] = qx / ql;
+            rotations[i * 4 + 1] = qy / ql;
+            rotations[i * 4 + 2] = qz / ql;
+            rotations[i * 4 + 3] = qw / ql;
 
             var maxScale = Math.max(scales[i * 3], scales[i * 3 + 1], scales[i * 3 + 2]);
             var wgt = 1 / (1 + maxScale);
