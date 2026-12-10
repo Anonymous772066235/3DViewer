@@ -662,6 +662,14 @@
 
     var collapsed = { A: false, B: false, S: false };
 
+    /* 图层子项展开态：图像波段默认折叠，其它结果图层仍默认展开。 */
+    function layerKidsExpanded(layer)
+    {
+        if (layer.kidsExpanded !== undefined) { return !!layer.kidsExpanded; }
+        if (layer.data && layer.data.image) { layer.kidsExpanded = false; return false; }
+        return true;
+    }
+
     /* 树结构签名：图层集合 / 可见性 / 名称 / 颜色 / 父子关系 / 折叠 / 选中。
      * 这些都没变时跳过整树重建（renderTree 内部会 innerHTML='' 全量重建）。 */
     var lastTreeSign = '';
@@ -692,7 +700,7 @@
 
 
     /* 场景树类型徽标：透明方形容器；网格为无向图，点云为点簇，
-     * 3DGS 为 RGB 外层柔光 + 内层实心交错椭圆（screen 叠加，三原色混色）。 */
+     * 3DGS 为 RGB 外层柔光 + 内层实心交错椭圆，图像为 3×3 栅格（波段按通道着色）。 */
     function layerKindTag(layer)
     {
         var d = layer.data || {};
@@ -735,6 +743,36 @@
                     '<circle cx="19" cy="8" r="2"/>' +
                     '<circle cx="16" cy="17" r="2"/>' +
                     '<circle cx="7" cy="18" r="2"/>' +
+                    '</g></svg>'
+            };
+        }
+        else if (d.image || d.imageBand)
+        {
+            if (d.imageBand)
+            {
+                var bn = d.imageBand.name;
+                if (bn === 'R') { color = '#ff4d4f'; }
+                else if (bn === 'G') { color = '#52c41a'; }
+                else if (bn === 'B') { color = '#4d8dff'; }
+            }
+            tag = {
+                cls: 'raster',
+                title: d.imageBand ? ('图像波段 ' + d.imageBand.name) : '图像栅格',
+                svg: '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                    '<g fill="none" stroke="currentColor" stroke-width="1.1" opacity=".45">' +
+                    '<rect x="3.5" y="3.5" width="17" height="17" rx="2"/>' +
+                    '<path d="M3.5 9.2 H20.5 M3.5 14.8 H20.5 M9.2 3.5 V20.5 M14.8 3.5 V20.5"/>' +
+                    '</g>' +
+                    '<g fill="currentColor" opacity=".85">' +
+                    '<rect x="5.4" y="5.4" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="10.7" y="5.4" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="16" y="5.4" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="5.4" y="10.7" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="10.7" y="10.7" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="16" y="10.7" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="5.4" y="16" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="10.7" y="16" width="2.4" height="2.4" rx=".5"/>' +
+                    '<rect x="16" y="16" width="2.4" height="2.4" rx=".5"/>' +
                     '</g></svg>'
             };
         }
@@ -1105,7 +1143,8 @@
             sig += '|' + SL.id + ',' + (SL.visible ? 1 : 0) + ',' + SL.kind + ',' + SL.slot +
                    ',' + SL.name + ',' + SL.color + ',' + (SL.parentId || 0) + ',' +
                    (SL.data ? SL.data.count : 0) + ',' + (SL.data ? SL.data.vertCount : 0) + ',' +
-                   ((SL.data && SL.data.splat) ? 1 : 0);
+                   ((SL.data && SL.data.splat) ? 1 : 0) + ',' +
+                   (layerKidsExpanded(SL) ? 1 : 0);
         }
         if (sig === lastTreeSign)
         {
@@ -1195,8 +1234,11 @@
                 }
             });
 
-            function emitRow(layer, depth)
+            function emitRow(layer, depth, container)
             {
+                container = container || children;
+                var myKids = byParent[layer.id] || [];
+                var kidsExpanded = layerKidsExpanded(layer);
                 var isMulti = app.selectedIds && app.selectedIds.size > 1 &&
                               app.selectedIds.has(layer.id);
                 var row = el('div', 'tree-item' +
@@ -1282,6 +1324,19 @@
                 });
 
                 row.appendChild(chk2);
+                if (myKids.length)
+                {
+                    var fold = el('span', 'caret', kidsExpanded ? '\u25BE' : '\u25B8');
+                    fold.title = kidsExpanded ? '折叠子图层' : '展开子图层';
+                    fold.addEventListener('click', function (ev)
+                    {
+                        ev.stopPropagation();
+                        layer.kidsExpanded = !kidsExpanded;
+                        renderTree();
+                    });
+                    fold.addEventListener('dblclick', function (ev) { ev.stopPropagation(); });
+                    row.appendChild(fold);
+                }
                 row.appendChild(kindTag);
                 row.appendChild(name);
                 row.appendChild(lid);
@@ -1307,11 +1362,11 @@
                     showCtxMenu(ev.clientX, ev.clientY, layer);
                 });
 
-                children.appendChild(row);
+                container.appendChild(row);
 
-                // 已派生的顶点云（子图层）
-                // 注意：kids 必须在这里就取，不能用后面 var kids 的声明（var 提升会导致此处是 undefined）
-                var myKids = byParent[layer.id] || [];
+                // 子图层容器：图像波段默认折叠，其它结果图层默认展开
+                var kidWrap = myKids.length
+                    ? el('div', 'tree-kids' + (kidsExpanded ? '' : ' collapsed')) : null;
                 var vKids = myKids.filter(function (k)
                 {
                     return k.data && k.data.format === 'vertices';
@@ -1346,13 +1401,13 @@
                         showVertexCtx(ev.clientX, ev.clientY, layer);
                     });
 
-                    children.appendChild(vrow);
+                    (kidWrap || container).appendChild(vrow);
                 }
 
-                var kids = myKids;
-                if (kids.length)
+                if (kidWrap)
                 {
-                    kids.forEach(function (k) { emitRow(k, depth + 1); });
+                    myKids.forEach(function (k) { emitRow(k, depth + 1, kidWrap); });
+                    container.appendChild(kidWrap);
                 }
             }
 
@@ -1625,22 +1680,26 @@
         }
 
         var hasSF = layer.kind === 'points' && sfs.length > 0;
-        var showSF = hasSF && pcm === 5;
+        var imageLayer = !!(layer.data && (layer.data.image || layer.data.imageBand));
+        /* 图像图层即使默认用顶点色显示，也要能看并编辑 SF 直方图范围：
+         * 父图层看 RGB 合计，波段子图层看本波段。 */
+        var showHist = hasSF && (pcm === 5 || imageLayer);
+        var showRange = hasSF && (pcm === 5 || imageLayer);
         $('row-sf').classList.toggle('show', hasSF);
-        $('row-sfrange').classList.toggle('show', showSF);
+        $('row-sfrange').classList.toggle('show', showRange);
         var rowCol = $('row-sfcolrange');
-        if (rowCol) { rowCol.classList.toggle('show', showSF); }
-        $('row-sframp').classList.toggle('show', showSF);
-        $('row-sfhist').classList.toggle('show', showSF);
+        if (rowCol) { rowCol.classList.toggle('show', showRange); }
+        $('row-sframp').classList.toggle('show', showRange);
+        $('row-sfhist').classList.toggle('show', showHist);
 
         var rowOut = $('row-sfout');
-        if (rowOut) { rowOut.classList.toggle('show', showSF); }
+        if (rowOut) { rowOut.classList.toggle('show', showRange); }
 
-        // 标量条「显示」开关（在分组标题行右侧，只在标量场模式出现）
+        // 标量条「显示」开关：SF 着色模式与图像直方图共用一个开关
         var sfWrap = $('sf-toggle-wrap');
-        if (sfWrap) { sfWrap.classList.toggle('show', showSF); }
+        if (sfWrap) { sfWrap.classList.toggle('show', showHist); }
 
-        if (showSF)
+        if (showHist)
         {
             var sfPick = sfs[Math.min(layer.sfIndex || 0, sfs.length - 1)];
             var loV = (typeof layer.sfMin === 'number' && isFinite(layer.sfMin)) ? layer.sfMin : sfPick.min;
@@ -5842,6 +5901,7 @@
 
     function histBins(sf)
     {
+        /* 图像波段在解析阶段已按 256 级计数归并出精确 bins；普通点云才走抽样。 */
         if (sf.histBins)
         {
             return sf.histBins;
@@ -5902,6 +5962,7 @@
             return;
         }
 
+        activateImageSfRender(l);
         l.sfColMin = (mn === null) ? null : mn;
         l.sfColMax = (mx === null) ? null : mx;
 
@@ -5921,7 +5982,8 @@
             return null;
         }
         var sfs = lay.data.scalars || [];
-        if (!sfs.length || (lay.pointColorMode | 0) !== 5)
+        var imageLayer = !!(lay.data && (lay.data.image || lay.data.imageBand));
+        if (!sfs.length || ((lay.pointColorMode | 0) !== 5 && !imageLayer))
         {
             return null;
         }
@@ -6154,6 +6216,11 @@
             if (!k)
             {
                 return;
+            }
+            var st0 = sfRulerState();
+            if (st0 && activateImageSfRender(st0.lay) && app)
+            {
+                app.markDirty();
             }
             ev.preventDefault();
             ev.stopPropagation();
@@ -6447,8 +6514,9 @@
         }
 
         var l = app ? app.getSelected() : null;
+        var imageLayer = !!(l && l.data && (l.data.image || l.data.imageBand));
         if (!l || l.kind !== 'points' || !l.data.scalars || l.data.scalars.length === 0 ||
-            (l.pointColorMode | 0) !== 5)
+            ((l.pointColorMode | 0) !== 5 && !imageLayer))
         {
             bar.classList.add('hidden');
             return;
@@ -6466,6 +6534,19 @@
         $('sf-max').textContent = fmtNum(mx);
         drawHist($('sf-hist'), sf, mn, mx, l.sfRamp | 0);
         bar.classList.remove('hidden');
+    }
+
+    /* 图像图层默认用顶点色显示 RGB；一旦编辑 SF 范围，就切到标量场着色，
+     * 与点云一样让 sfMin/sfMax / sfColMin/sfColMax 立即作用于渲染。 */
+    function activateImageSfRender(l)
+    {
+        if (!l || !l.data || !(l.data.image || l.data.imageBand)) { return false; }
+        if ((l.pointColorMode | 0) === 5) { return false; }
+        l.pointColorMode = 5;
+        var sel = $('p-pointcolor');
+        if (sel) { sel.value = '5'; }
+        setInfo('已按标量场范围渲染图像图层');
+        return true;
     }
 
     /* 应用用户输入的标量场范围（留空 = 自动） */
@@ -6503,6 +6584,7 @@
             return;
         }
 
+        activateImageSfRender(l);
         l.sfMin = mn;
         l.sfMax = mx;
         updateColorBar();
@@ -7528,6 +7610,7 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.pointSize = parseFloat(this.value);
+            l.pointSizeCustom = true;   // 单独调过之后不再继承全局点大小
             app.markDirty();
         });
 
@@ -7580,6 +7663,7 @@
         {
             var l = app.getSelected();
             if (!l) { return; }
+            activateImageSfRender(l);
             l.sfIndex = parseInt(this.value, 10) || 0;
             l.sfMin = null;
             l.sfMax = null;
@@ -7596,6 +7680,7 @@
         {
             var l3 = app ? app.getSelected() : null;
             if (!l3) { return; }
+            activateImageSfRender(l3);
             l3.sfColMin = null;
             l3.sfColMax = null;
             app.markDirty();
@@ -7607,6 +7692,7 @@
         {
             var l = app.getSelected();
             if (!l) { return; }
+            activateImageSfRender(l);
             l.sfMin = null;
             l.sfMax = null;
             $('p-sfmin').value = '';
@@ -7705,6 +7791,7 @@
             var l = app.getSelected();
             if (!l) { return; }
             l.pointSize = parseFloat(this.value);
+            l.pointSizeCustom = true;   // 单独调过之后不再继承全局点大小
             app.markDirty();
         });
 
@@ -7771,6 +7858,7 @@
         $('opt-ghost').checked = !!app.settings.ghost;
         $('opt-grid').checked = !!app.settings.grid;
         $('opt-axes').checked = !!app.settings.axes;
+        $('opt-global-pointsize').value = app.settings.globalPointSize || 3;
         $('opt-lightfollow').checked = !!app.settings.lightFollow;
         $('opt-lightaz').value = Math.round((app.settings.lightAz || 0) * 180 / Math.PI);
         $('opt-lightel').value = Math.round((app.settings.lightEl || 0) * 180 / Math.PI);
@@ -7843,6 +7931,11 @@
         {
             app.settings.axes = this.checked;
             app.markDirty();
+        });
+
+        $('opt-global-pointsize').addEventListener('input', function ()
+        {
+            app.setGlobalPointSize(this.value);
         });
 
         $('btn-normals').addEventListener('click', function ()

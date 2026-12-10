@@ -2426,6 +2426,8 @@
     var KIND_BY_EXT = {
         stl: 'stl', obj: 'obj', ply: 'ply', splat: 'splat', off: 'off',
         pcd: 'pcd', glb: 'glb', gltf: 'gltf',
+        png: 'image', jpg: 'image', jpeg: 'image', webp: 'image',
+        bmp: 'image', gif: 'image', avif: 'image',
         txt: 'points', xyz: 'points', csv: 'points', asc: 'points',
         pts: 'points', dat: 'points', ptx: 'points'
     };
@@ -2445,7 +2447,9 @@
         laz: 'LAZ 是压缩 LAS，请先解压并转换为 PCD 或 XYZ',
         e57: 'E57 暂不支持，请先转换为 PCD 或 XYZ',
         wrl: 'VRML 暂不支持，请导出为 OBJ',
-        ksplat: '3DGS .ksplat 暂不支持，请导出为 Gaussian PLY 或 .splat'
+        ksplat: '3DGS .ksplat 暂不支持，请导出为 Gaussian PLY 或 .splat',
+        tif: 'TIFF 多波段暂不支持，请先导出为 PNG / JPEG / WebP（RGB 波段）',
+        tiff: 'TIFF 多波段暂不支持，请先导出为 PNG / JPEG / WebP（RGB 波段）'
     };
 
     function isLikelyText(str)
@@ -2465,7 +2469,7 @@
         var ext = extOf(file.name);
         var head = ext ? ('不支持的格式 .' + ext) : '无法识别的文件格式';
         var hint = UNSUPPORTED_HINT[ext];
-        return head + '（当前支持 STL / OBJ / PLY / OFF / GLB / glTF / PCD / 点云文本 / 3DGS Gaussian PLY / .splat）' +
+        return head + '（当前支持 STL / OBJ / PLY / OFF / GLB / glTF / PCD / 点云文本 / 3DGS Gaussian PLY / .splat / PNG / JPEG / WebP / BMP / GIF / AVIF）' +
             (hint ? '：' + hint : '');
     }
 
@@ -2481,6 +2485,7 @@
         // 无扩展名：读取头部嗅探
         var buf = await readSlice(file, 0, Math.min(file.size, 84));
         var dv = new DataView(buf);
+        if (isLikelyImage(buf)) { return 'image'; }
         if (file.size >= 84)
         {
             var n = dv.getUint32(80, true);
@@ -2661,6 +2666,219 @@
         };
     }
 
+    /* 图像点化：像素中心映射到 z=0 平面，像素色作为顶点色。
+     * 多波段（RGB，必要时 A）保留为字节数组，主线程再生成默认隐藏的子图层。 */
+    var IMAGE_MAX_POINTS = 2000000;
+    var IMAGE_SF_BINS = 48;   /* 与 ui.js HIST_BINS 保持一致 */
+
+    function isLikelyImage(buf)
+    {
+        if (!buf || buf.byteLength < 12) { return false; }
+        var b = new Uint8Array(buf);
+        var png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        var ok = true;
+        for (var i = 0; i < png.length; i++) { if (b[i] !== png[i]) { ok = false; break; } }
+        if (ok) { return true; }
+        if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) { return true; }
+        if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) { return true; }
+        if (b[0] === 0x42 && b[1] === 0x4d) { return true; }
+        if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+            b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) { return true; }
+        if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70 &&
+            ((b[8] === 0x61 && b[9] === 0x76 && b[10] === 0x69 && b[11] === 0x66) ||
+             (b[8] === 0x61 && b[9] === 0x76 && b[10] === 0x69 && b[11] === 0x73))) { return true; }
+        return false;
+    }
+
+    async function parseIMAGE(file, opts, onProgress)
+    {
+        if (typeof createImageBitmap !== 'function')
+        {
+            throw new Error('当前浏览器不支持 createImageBitmap，无法导入图像');
+        }
+        function progress(frac, text) { if (onProgress) { onProgress(frac, text); } }
+        progress(0.02, '解码图像 ' + file.name);
+
+        var bmp;
+        try
+        {
+            bmp = await createImageBitmap(file);
+        }
+        catch (e)
+        {
+            throw new Error('图像解码失败：' + (e && e.message || e));
+        }
+        var w = bmp.width, h = bmp.height;
+        if (!w || !h) { throw new Error('图像尺寸无效'); }
+
+        var canvas;
+        if (typeof OffscreenCanvas !== 'undefined')
+        {
+            canvas = new OffscreenCanvas(w, h);
+        }
+        else if (typeof document !== 'undefined')
+        {
+            canvas = document.createElement('canvas');
+            canvas.width = w; canvas.height = h;
+        }
+        else
+        {
+            throw new Error('当前环境无法读取图像像素');
+        }
+        var ctx = canvas.getContext('2d', { willReadFrequently: true });
+        if (!ctx) { throw new Error('无法创建 2D 画布读取图像像素'); }
+        ctx.drawImage(bmp, 0, 0);
+        progress(0.20, '读取像素 ' + w + '×' + h);
+        var pixels = ctx.getImageData(0, 0, w, h).data;
+        if (bmp.close) { bmp.close(); }
+
+        var maxPts = Math.max(1, (opts && opts.imageMaxPoints) || IMAGE_MAX_POINTS);
+        var stride = Math.max(1, Math.ceil(Math.sqrt((w * h) / maxPts)));
+        var cap = Math.ceil(w / stride) * Math.ceil(h / stride);
+        var positions = new Float32Array(cap * 3);
+        var colors = new Float32Array(cap * 3);
+        var gBytes = new Uint8Array(cap), rBytes = new Uint8Array(cap);
+        var g2Bytes = new Uint8Array(cap), bBytes = new Uint8Array(cap), aBytes = new Uint8Array(cap);
+        /* 256 级精确计数：直方图直接由这些计数归并，避免 UI 再抽样。 */
+        var histY = new Uint32Array(256), histR = new Uint32Array(256);
+        var histG = new Uint32Array(256), histB = new Uint32Array(256), histA = new Uint32Array(256);
+        var mnx = Infinity, mny = Infinity, mxX = -Infinity, mxY = -Infinity;
+        var count = 0, isGray = true, firstAlpha = -1, alphaVaries = false;
+
+        for (var row = 0; row < h; row += stride)
+        {
+            var y = (h - 1) / 2 - row;
+            for (var col = 0; col < w; col += stride)
+            {
+                var p = (row * w + col) * 4;
+                var r = pixels[p], g = pixels[p + 1], b = pixels[p + 2], a = pixels[p + 3];
+                if (a === 0) { continue; }              // 全透明像素不参与点化
+                if (r !== g || g !== b) { isGray = false; }
+                if (firstAlpha < 0) { firstAlpha = a; }
+                else if (a !== firstAlpha) { alphaVaries = true; }
+
+                var q = count * 3;
+                var x = col - (w - 1) / 2;
+                positions[q] = x; positions[q + 1] = y; positions[q + 2] = 0;
+                if (x < mnx) { mnx = x; } if (x > mxX) { mxX = x; }
+                if (y < mny) { mny = y; } if (y > mxY) { mxY = y; }
+                colors[q] = r / 255; colors[q + 1] = g / 255; colors[q + 2] = b / 255;
+                var yv = Math.round((r + g + b) / 3);
+                gBytes[count] = yv; histY[yv]++;
+                rBytes[count] = r; histR[r]++;
+                g2Bytes[count] = g; histG[g]++;
+                bBytes[count] = b; histB[b]++;
+                aBytes[count] = a; histA[a]++;
+                count++;
+            }
+            if ((row / stride) % 64 === 0)
+            {
+                progress(0.20 + 0.72 * ((row / stride) / Math.ceil(h / stride)),
+                    '点化像素 ' + count.toLocaleString());
+            }
+        }
+        if (!count) { throw new Error('图像没有可见像素（全透明）'); }
+
+        positions = positions.slice(0, count * 3);
+        colors = colors.slice(0, count * 3);
+        gBytes = gBytes.slice(0, count);
+        rBytes = rBytes.slice(0, count);
+        g2Bytes = g2Bytes.slice(0, count);
+        bBytes = bBytes.slice(0, count);
+        aBytes = aBytes.slice(0, count);
+
+        var bandNames = isGray ? ['Y'] : ['R', 'G', 'B'];
+        if (alphaVaries) { bandNames.push('A'); }
+        var valuesByName = { Y: gBytes, R: rBytes, G: g2Bytes, B: bBytes, A: aBytes };
+        var histByName = { Y: histY, R: histR, G: histG, B: histB, A: histA };
+        var bands = bandNames.map(function (name)
+        {
+            return { name: name, values: valuesByName[name] };
+        });
+        /* 与普通点云一致：每个波段同时登记为标量场，可在属性面板切换 SF 着色。
+         * 标量值保留原始 0~255；min/max 与直方图均由 256 级计数精确统计，不抽样。 */
+        function binsFromHist(hist256, lo, hi)
+        {
+            var span = (hi - lo) || 1;
+            var bins = new Uint32Array(IMAGE_SF_BINS);
+            for (var bvi = lo; bvi <= hi; bvi++)
+            {
+                var cnt = hist256[bvi];
+                if (!cnt) { continue; }
+                var bi = Math.floor((bvi - lo) / span * IMAGE_SF_BINS);
+                if (bi < 0) { bi = 0; }
+                if (bi >= IMAGE_SF_BINS) { bi = IMAGE_SF_BINS - 1; }
+                bins[bi] += cnt;
+            }
+            return bins;
+        }
+
+        var scalars = [];
+        if (!isGray)
+        {
+            /* 父图层默认展示“RGB 合计”直方图：R/G/B 三个通道的计数直接相加，
+             * 值字段用灰度均值，供切换到 SF 着色时有合理颜色。 */
+            var histTotal = new Uint32Array(256);
+            for (var tvi = 0; tvi < 256; tvi++)
+            {
+                histTotal[tvi] = histR[tvi] + histG[tvi] + histB[tvi];
+            }
+            var totalVals = new Float32Array(gBytes.length);
+            for (var tpi = 0; tpi < gBytes.length; tpi++) { totalVals[tpi] = gBytes[tpi]; }
+            scalars.push({
+                name: 'RGB(合计)',
+                values: totalVals,
+                min: 0,
+                max: 255,
+                histBins: binsFromHist(histTotal, 0, 255)
+            });
+        }
+        bandNames.forEach(function (name)
+        {
+            var bytes = valuesByName[name];
+            var hist256 = histByName[name];
+            var lo = 255, hi = 0;
+            for (var lvi = 0; lvi < 256; lvi++)
+            {
+                if (hist256[lvi]) { lo = lvi; break; }
+            }
+            for (var hvi = 255; hvi >= 0; hvi--)
+            {
+                if (hist256[hvi]) { hi = hvi; break; }
+            }
+            var vals = new Float32Array(bytes.length);
+            for (var vi = 0; vi < bytes.length; vi++) { vals[vi] = bytes[vi]; }
+            scalars.push({
+                name: name,
+                values: vals,
+                min: lo,
+                max: hi,
+                histBins: binsFromHist(hist256, lo, hi)
+            });
+        });
+
+        progress(0.98, '图像点化完成');
+        return {
+            kind: 'points',
+            positions: positions,
+            count: count,
+            colors: colors,
+            bbox: { min: [mnx, mny, 0], max: [mxX, mxY, 0] },
+            format: isGray ? 'IMAGE(GRAY)' : 'IMAGE(RGB)',
+            note: '图像点化：z=0；' + w + '×' + h + '；采样步长 ' + stride +
+                '；' + count.toLocaleString() + ' 点' + (alphaVaries ? '；A 波段单独隐藏' : ''),
+            image: {
+                width: w,
+                height: h,
+                stride: stride,
+                bands: bands
+            },
+            normals: null,
+            tags: null,
+            scalars: scalars
+        };
+    }
+
     async function loadFile(file, opts, onProgress, confirmColumns)
     {
         var o = opts || {};
@@ -2675,6 +2893,7 @@
         else if (kind === 'pcd') { res = await parsePCD(file, o, onProgress); }
         else if (kind === 'glb') { res = await parseGLTF(file, o, onProgress, true); }
         else if (kind === 'gltf') { res = await parseGLTF(file, o, onProgress, false); }
+        else if (kind === 'image') { res = await parseIMAGE(file, o, onProgress); }
         else if (kind === 'points')
         {
             var plan = null;
@@ -3893,10 +4112,46 @@ if (typeof importScripts === 'function')
 
                     if (!data) { self.postMessage({ id: m.id, cmd: 'cancelled' }); return; }
 
-                    /* 点云（无面片）不需要预处理，直接回传 */
+                    /* 点云（无面片）不需要预处理，直接回传；
+                     * 图像点化会带顶点色与多波段字节，一并 transfer，避免大数组复制。 */
                     if (data.kind !== 'mesh')
                     {
-                        self.postMessage({ id: m.id, cmd: 'parsed', data: data });
+                        var ptTransfers = [];
+                        var ptSeen = [];
+                        function addPtTransfer(buf)
+                        {
+                            if (buf && ptSeen.indexOf(buf) < 0)
+                            {
+                                ptSeen.push(buf); ptTransfers.push(buf);
+                            }
+                        }
+                        addPtTransfer(data.positions && data.positions.buffer);
+                        addPtTransfer(data.colors && data.colors.buffer);
+                        addPtTransfer(data.normals && data.normals.buffer);
+                        addPtTransfer(data.tags && data.tags.buffer);
+                        if (data.scalars)
+                        {
+                            for (var si = 0; si < data.scalars.length; si++)
+                            {
+                                addPtTransfer(data.scalars[si].values && data.scalars[si].values.buffer);
+                                addPtTransfer(data.scalars[si].histBins && data.scalars[si].histBins.buffer);
+                            }
+                        }
+                        if (data.image && data.image.bands)
+                        {
+                            for (var bi = 0; bi < data.image.bands.length; bi++)
+                            {
+                                addPtTransfer(data.image.bands[bi].values.buffer);
+                            }
+                        }
+                        if (data.splat)
+                        {
+                            ['scales', 'rotations', 'opacities', 'sh'].forEach(function (key)
+                            {
+                                addPtTransfer(data.splat[key] && data.splat[key].buffer);
+                            });
+                        }
+                        self.postMessage({ id: m.id, cmd: 'parsed', data: data }, ptTransfers);
                         return;
                     }
 

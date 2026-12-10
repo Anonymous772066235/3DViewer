@@ -386,31 +386,6 @@
         return false;
     }
 
-    /* SELECT 的字母 type-ahead 与快捷键共存：
-     * 若按下的字母能匹配当前下拉里某个选项的首字母，交给浏览器做 type-ahead；
-     * 否则（比如 P/W/N 在只有「A/B/S」的槽位下拉里）照常触发快捷键。
-     * 这样既保留下拉的键盘选择，又不在属性面板里丢快捷键。 */
-    function selectTypeahead(e)
-    {
-        var t = e.target;
-        if (!t || (t.tagName || '').toUpperCase() !== 'SELECT') { return false; }
-        if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) { return false; }
-        if (!e.key || e.key.length !== 1 || !/[a-z0-9]/i.test(e.key)) { return false; }
-        var ch = e.key.toLowerCase();
-        var opts = t.options || [];
-        for (var i = 0; i < opts.length; i++)
-        {
-            /* 选项文本可能是「左侧 (A)」——首字母是中文，但 value 是 A；
-             * text 里的括号字母也应算 type-ahead 候选。 */
-            var text = (opts[i].text || '').toLowerCase();
-            var val = (opts[i].value || '').toLowerCase();
-            if (val.charAt(0) === ch || text.charAt(0) === ch ||
-                /\([^)]*\)/.test(text) && text.replace(/^.*\(|\).*$/g, '').charAt(0) === ch)
-            { return true; }
-        }
-        return false;
-    }
-
     function onKeydown(e)
     {
         var combo = comboOf(e);
@@ -429,7 +404,7 @@
         if (e.repeat) { return; }
         if (visible('modal') || visible('normdlg') || visible('typedlg') ||
             visible('memdlg') || visible('errdlg') || visible('coldlg')) { return; }
-        if (selectTypeahead(e)) { return; }   /* 下拉能用这个字母跳选项 → 让它自己处理 */
+        /* 只有正在打字的输入框让位；下拉/按钮/复选框都不拦快捷键。 */
         if (inEditable(e)) { return; }
 
         for (var i = 0; i < KEYS.length; i++)
@@ -653,7 +628,8 @@
             lightAz: Math.PI * 0.25,
             lightEl: Math.PI * 0.20,
             lineWidth: 1.1,
-            pointScale: 1.0
+            pointScale: 1.0,
+            globalPointSize: 3     /* 图层未单独调整点大小时继承此值 */
         };
 
         // 默认左右相机同步：两个视图共用同一个相机对象
@@ -1257,7 +1233,7 @@
         'color', 'colorRgb', 'backColor', 'backColorRgb',
         'wireColor', 'wireColorRgb', 'vertColor', 'vertColorRgb',
         'boundaryColor', 'boundaryColorRgb',
-        'opacity', 'pointSize', 'pointColorMode', 'sfIndex', 'sfMin', 'sfMax', 'sfRamp',
+        'opacity', 'pointSize', 'pointSizeCustom', 'pointColorMode', 'sfIndex', 'sfMin', 'sfMax', 'sfRamp',
         'gs', 'shadeMode', 'showFaces', 'showWire', 'showVerts', 'showBoundary', 'showNormals', 'normalLen'
     ];
 
@@ -1300,6 +1276,98 @@
         lay.pointSize = 2;
         lay.opacity = 1;
         lay.pointColorMode = 0;
+    };
+
+    /* 图像多波段：RGB（及可变 A）各建一个默认隐藏的子图层，挂在父图层下。
+     * 顶点色按通道本色显示（R 红 / G 绿 / B 蓝；Y / A 无固有色调用灰度），
+     * 并登记为同名标量场；主图层继续显示 RGB 顶点色。 */
+    App.prototype.addImageBandLayers = function (parent, data, baseName)
+    {
+        var img = data && data.image;
+        if (!img || !img.bands || img.bands.length < 2) { return; }
+        for (var bi = 0; bi < img.bands.length; bi++)
+        {
+            var band = img.bands[bi];
+            var values = band.values;
+            if (!values || !values.length) { continue; }
+            var parentScalar = null;
+            if (data.scalars)
+            {
+                for (var si = 0; si < data.scalars.length; si++)
+                {
+                    if (data.scalars[si].name === band.name) { parentScalar = data.scalars[si]; break; }
+                }
+            }
+            var sfValues = parentScalar ? parentScalar.values : new Float32Array(values.length);
+            var sfMin = 255, sfMax = 0;
+            if (parentScalar)
+            {
+                sfMin = parentScalar.min; sfMax = parentScalar.max;
+            }
+            else
+            {
+                for (var vi = 0; vi < values.length; vi++)
+                {
+                    var raw = values[vi];
+                    sfValues[vi] = raw;
+                    if (raw < sfMin) { sfMin = raw; }
+                    if (raw > sfMax) { sfMax = raw; }
+                }
+            }
+            var colors = new Float32Array(values.length * 3);
+            for (var i = 0; i < values.length; i++)
+            {
+                var v = sfValues[i] / 255;   // 顶点色 0~1，SF 保留 0~255
+                if (band.name === 'R')
+                {
+                    colors[i * 3] = v; colors[i * 3 + 1] = 0; colors[i * 3 + 2] = 0;
+                }
+                else if (band.name === 'G')
+                {
+                    colors[i * 3] = 0; colors[i * 3 + 1] = v; colors[i * 3 + 2] = 0;
+                }
+                else if (band.name === 'B')
+                {
+                    colors[i * 3] = 0; colors[i * 3 + 1] = 0; colors[i * 3 + 2] = v;
+                }
+                else
+                {
+                    colors[i * 3] = v; colors[i * 3 + 1] = v; colors[i * 3 + 2] = v;
+                }
+            }
+            var bandData = {
+                kind: 'points',
+                positions: data.positions,
+                count: data.count,
+                colors: colors,
+                normals: null,
+                bbox: data.bbox,
+                format: 'IMAGE(BAND ' + band.name + ')',
+                note: (data.note || '') + '；波段 ' + band.name,
+                imageBand: { name: band.name, parentUid: parent.uid, colorSource: band.name },
+                tags: null,
+                scalars: [{
+                    name: band.name,
+                    values: sfValues,
+                    min: sfMin,
+                    max: sfMax,
+                    histBins: parentScalar ? parentScalar.histBins : null
+                }]
+            };
+            var key = 'image-band|' + parent.uid + '|' + band.name;
+            var child = this.createLayer(baseName + '.' + band.name, parent.slot, bandData, key);
+            child.parentId = parent.id;
+            child.visible = false;
+            child.pointSizeCustom = false;   // 继承全局点大小
+            child.pointColorMode = 4;        // 显示按通道本色复制的顶点色
+            child.sourceFile = parent.sourceFile;
+            child.sourceUrl = parent.sourceUrl || '';
+            child.absPath = parent.absPath;
+            child.hasFileRef = parent.hasFileRef;
+            child.isImageBand = true;
+            this.renderer.uploadLayer(child);
+            this.layers.push(child);
+        }
     };
 
     App.prototype.extractVertices = function (targetSlot)
@@ -1791,11 +1859,14 @@
                 boundaryColor: '#ff2d55',
                 boundaryColorRgb: global.MV.util.hexToRgb('#ff2d55'),
                 opacity: 1,
-                pointSize: 3,
+                pointSize: this.settings.globalPointSize || 3,
+                pointSizeCustom: false,   /* true = 用户单独调过，不再继承全局点大小 */
                 /* 默认着色：有标量场→彩虹(5)；否则有顶点色→顶点色(4)；再否则单色(0)。
-                 * 之前忽略 colors 导致带 RGB 的 PLY 导入后默认看不到颜色。 */
-                pointColorMode: (data.kind === 'points' && data.scalars && data.scalars.length > 0)
-                    ? 5 : (data.colors ? 4 : 0),
+                 * 图像点图层虽有波段 SF，但默认仍显示 RGB 顶点色。 */
+                pointColorMode: data.image
+                    ? 4
+                    : ((data.kind === 'points' && data.scalars && data.scalars.length > 0)
+                        ? 5 : (data.colors ? 4 : 0)),
                 sfIndex: 0,
                 sfMin: null,
                 sfMax: null,
@@ -3383,6 +3454,11 @@
                 self.renderer.uploadLayer(layer);
             }
             self.layers.push(layer);
+            if (data.image)
+            {
+                layer.pointColorMode = 4;   // 虽有波段 SF，图像默认仍显示 RGB 顶点色
+                self.addImageBandLayers(layer, data, baseName);
+            }
             /* 拾取网格后台预建：首次点选大模型时不卡 */
             self.schedulePickGrid(layer);
 
@@ -4570,6 +4646,24 @@
         }
         return fallback;
     }
+
+    /* 全局点大小：只改写未单独调整过点大小的图层。
+     * pointSizeCustom=true 的图层保留自身值，不再继承全局设置。 */
+    App.prototype.setGlobalPointSize = function (value)
+    {
+        var v = parseFloat(value);
+        if (!isFinite(v)) { return this.settings.globalPointSize; }
+        v = Math.max(1, Math.min(24, v));
+        this.settings.globalPointSize = v;
+        for (var i = 0; i < this.layers.length; i++)
+        {
+            var l = this.layers[i];
+            if (!l.pointSizeCustom) { l.pointSize = v; }
+        }
+        if (global.MV.ui && global.MV.ui.renderProps) { global.MV.ui.renderProps(); }
+        this.markDirty();
+        return v;
+    };
 
     App.prototype.setTheme = function (light)
     {
@@ -6623,9 +6717,17 @@
                 var l = app.layers[i];
                 if (onlyId && l.id !== onlyId) { continue; }
                 if (!l.visible || !l.gpu) { continue; }
-                if (v && v.slots && !(app.settings && app.settings.singleView) &&
-                    !v.slots[l.slot] && l.slot !== 'S') { continue; }
+                /* 双窗：当前视口槽位（左 A / 右 B）+ 公共 S 可拾取，对侧槽位不参与。
+                 * 当前槽位优先级更高，S 作为两侧共享基准仍可被命中。
+                 * 单窗：所有可见图层可拾取；显式 rayPickLayer(layerId) 不受此限制。 */
+                if (!onlyId && !(app.settings && app.settings.singleView))
+                {
+                    var activeSlot = vi === 0 ? 'A' : (vi === 1 ? 'B' : null);
+                    if (activeSlot && l.slot !== activeSlot && l.slot !== 'S') { continue; }
+                }
                 var req = { id: l.id, kind: l.kind === 'mesh' ? 'mesh' : 'points' };
+                req.slot = l.slot;
+                req.priority = (l.slot === 'S') ? 0 : 1;
                 if (req.kind === 'points')
                 {
                     req.shape = app.pickShape(l, vi);
@@ -6633,6 +6735,10 @@
                 }
                 out.push(req);
             }
+            out.sort(function (a, b)
+            {
+                return (b.priority || 0) - (a.priority || 0);
+            });
             return out;
         }
 
@@ -7092,8 +7198,7 @@
             global.addEventListener('keydown', function (e)
             {
                 if (!(e.shiftKey && (e.key === 'T' || e.key === 't'))) { return; }
-                var tag = (e.target && e.target.tagName || '').toLowerCase();
-                if (tag === 'input' || tag === 'select' || tag === 'textarea') { return; }
+                if (inEditable(e)) { return; }
                 e.preventDefault();
                 var order = ['default', 'emerald', 'amber', 'blueprint'];
                 var i = order.indexOf(app.settings.palette || 'default');

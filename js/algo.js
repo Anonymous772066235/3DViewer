@@ -495,18 +495,21 @@
 
     function pickScene(eye, dir, layers, scenes)
     {
-        var bestT = Infinity, best = null;
+        var bestT = Infinity, best = null, bestPriority = -1;
         for (var i = 0; i < layers.length; i++)
         {
             var req = layers[i];
             var sc = scenes[req.id];
             if (!sc) { continue; }
+            var pri = req.priority || 0;
             var hit = null;
             if (sc.kind === 'mesh')
             {
                 hit = pickMesh(eye, dir, sc.positions, sc.remap, sc.count, sc.grid);
-                if (hit && hit.t > 0 && hit.t < bestT)
+                if (hit && hit.t > 0 &&
+                    (pri > bestPriority || (pri === bestPriority && hit.t < bestT)))
                 {
+                    bestPriority = pri;
                     bestT = hit.t;
                     /* tri 是该层的 0 基面片索引，供拾取清单显示。 */
                     best = { layerId: req.id, pos: hit.pos, normal: hit.normal, tri: hit.tri };
@@ -517,8 +520,9 @@
                 /* 3DGS：按高斯椭球求交，命中带回索引、中心点与椭球属性。 */
                 hit = pickSplat(eye, dir, sc.positions, sc.count, sc.splat,
                     req.shape, sc.pointGrid);
-                if (hit && hit.t < bestT)
+                if (hit && (pri > bestPriority || (pri === bestPriority && hit.t < bestT)))
                 {
+                    bestPriority = pri;
                     bestT = hit.t;
                     best = hit;
                     best.layerId = req.id;
@@ -528,9 +532,11 @@
             {
                 hit = pickPoints(eye, dir, sc.positions, sc.count, req.shape, req.camB,
                     sc.normals, sc.tags, sc.scalars, sc.pointGrid);
-                /* 点云沿用旧语义：命中即覆盖先前 bestT，按十字中心距离优先。 */
-                if (hit)
+                /* 点云沿用旧语义：同级命中即覆盖，按十字中心距离优先；
+                 * 当前视口槽位始终优先于公共 S。 */
+                if (hit && pri >= bestPriority)
                 {
+                    bestPriority = pri;
                     bestT = hit.t;
                     best = { layerId: req.id, pos: hit.pos, normal: hit.normal,
                         tag: hit.tag, scalars: hit.scalars, index: hit.index, tri: -1 };

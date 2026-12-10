@@ -378,6 +378,19 @@ button.danger-btn:hover {
     display: none;
 }
 
+/* 图层子项折叠：图像波段默认收起，点击父行箭头展开 */
+.tree-item .caret {
+    width: 12px;
+    flex: 0 0 12px;
+    text-align: center;
+    color: var(--dim);
+    font-size: 11px;
+    cursor: pointer;
+}
+.tree-kids.collapsed {
+    display: none;
+}
+
 .tree-item {
     display: flex;
     align-items: center;
