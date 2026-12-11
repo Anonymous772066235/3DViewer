@@ -226,6 +226,8 @@
         { k: 'Shift+s', g: '文件', label: '导出菜单', run: function () { click('btn-export'); } },
         { k: 'F2', g: '图层', label: '重命名选中图层',
             run: function () { global.MV.ui.beginRenameSelected(); } },
+        { k: 'Ctrl+g', g: '图层', label: '将选中图层分组',
+            run: function (a) { a.groupSelectedLayers(); } },
         { k: 'Delete', g: '文件', label: '删除选中图层', run: function (a)
             { if (a.selectedId !== null) { a.removeLayer(a.selectedId); } } },
         { k: 'Shift+Delete', g: '文件', label: '清空全部图层', run: function () { click('btn-clear'); } },
@@ -1413,6 +1415,7 @@
             var clayer = this.createLayer('vertices', slotOut, cdata,
                 'verts:' + src.id + ':' + cn + ':' + slotOut);
             clayer.parentId = src.id;
+            src.kidsExpanded = false;   // 顶点点云作为派生层默认折叠
             clayer.visible = true;
             this.applyVertexCloudStyle(clayer);
             this.layers.push(clayer);
@@ -1487,6 +1490,7 @@
         var lay = this.createLayer('vertices', slotOut, data,
             'verts:' + src.id + ':' + n + ':' + slotOut);
         lay.parentId = src.id;
+        src.kidsExpanded = false;   // 顶点点云作为派生层默认折叠
         lay.visible = true;
         this.applyVertexCloudStyle(lay);
         this.layers.push(lay);
@@ -2043,6 +2047,74 @@
         return true;
     };
 
+    /* 图层分组：创建一个纯树节点，把同侧多选图层挂到它下面。
+     * 分组本身不参与渲染/拾取；删除分组只解散关系，子图层保留。 */
+    App.prototype.groupSelectedLayers = function ()
+    {
+        var layers = (this.getSelectedLayers ? this.getSelectedLayers() : []).filter(function (l)
+        {
+            return l && !l.isGroup;
+        });
+        if (layers.length < 2)
+        {
+            global.MV.ui.setInfo('请在场景树中选中至少两个图层（Ctrl/Cmd 或 Shift 多选）',
+                false, 'warn');
+            return false;
+        }
+
+        var slot = layers[0].slot;
+        for (var si = 1; si < layers.length; si++)
+        {
+            if (layers[si].slot !== slot)
+            {
+                global.MV.ui.setInfo('图层分组仅支持同一侧（A / B / 公共）的图层',
+                    false, 'warn');
+                return false;
+            }
+        }
+
+        var groupColor = '#8fa3ff';
+        var group = {
+            id: this.nextId++,
+            uid: 'G' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+            name: this.uniqueLayerName('分组'),
+            slot: slot,
+            kind: 'group',
+            data: { kind: 'group', count: layers.length, bbox: null, note: '' },
+            visible: true,
+            shownAt: Date.now(),
+            gpu: null,
+            isGroup: true,
+            color: groupColor,
+            colorRgb: global.MV.util.hexToRgb(groupColor),
+            opacity: 1,
+            pointSize: this.settings.globalPointSize || 3,
+            pointColorMode: 0,
+            sfIndex: 0,
+            sfRamp: 0
+        };
+
+        var minAt = this.layers.length;
+        layers.forEach(function (l)
+        {
+            var at = this.layers.indexOf(l);
+            if (at >= 0 && at < minAt) { minAt = at; }
+        }, this);
+        this.layers.splice(minAt, 0, group);
+        layers.forEach(function (l) { l.parentId = group.id; });
+
+        this.selectedId = group.id;
+        if (!this.selectedIds) { this.selectedIds = new Set(); }
+        this.selectedIds.clear();
+        this.selectedIds.add(group.id);
+        this.selectLayerAnchor = group.id;
+
+        global.MV.ui.refreshUI();
+        this.markDirty();
+        global.MV.ui.setInfo('已将 ' + layers.length + ' 个图层加入分组「' + group.name + '」');
+        return true;
+    };
+
     App.prototype.selectLayer = function (id, mode)
     {
         this.clearVertexPreview();
@@ -2115,6 +2187,33 @@
 
     App.prototype.removeLayer = function (id)
     {
+        // 分组只是树节点：解散后子图层回到原槽位根级，不随分组一起删除
+        var target = null;
+        for (var ti0 = 0; ti0 < this.layers.length; ti0++)
+        {
+            if (this.layers[ti0].id === id) { target = this.layers[ti0]; break; }
+        }
+        if (target && target.isGroup)
+        {
+            var childCount = 0;
+            for (var gi = 0; gi < this.layers.length; gi++)
+            {
+                if (this.layers[gi].parentId === id)
+                {
+                    this.layers[gi].parentId = null;
+                    childCount++;
+                }
+            }
+            if (this.removeSingleLayer(id))
+            {
+                global.MV.ui.refreshUI();
+                this.markDirty();
+                global.MV.ui.setInfo('已解散分组「' + target.name + '」；' +
+                    childCount + ' 个子图层已保留');
+            }
+            return;
+        }
+
         // 收集目标层及其所有后代（结果图层挂在源图层下面）
         var targets = [id];
         for (var t = 0; t < targets.length; t++)
@@ -2982,12 +3081,41 @@
         var a0 = (r0 && r0.h > 0) ? (r0.w / r0.h) : 1;
         var a1 = (r1 && r1.h > 0) ? (r1.w / r1.h) : 1;
 
+        function bboxOf(l)
+        {
+            if (!l || !l.isGroup) { return l && l.data && l.data.bbox; }
+            var lo = null, hi = null;
+            for (var i = 0; i < this.layers.length; i++)
+            {
+                var c = this.layers[i];
+                if (c.parentId !== l.id) { continue; }
+                var bb = bboxOf.call(this, c);
+                if (!bb || !bb.min || !bb.max) { continue; }
+                if (!lo) { lo = bb.min.slice(); hi = bb.max.slice(); }
+                else
+                {
+                    for (var k = 0; k < 3; k++)
+                    {
+                        if (bb.min[k] < lo[k]) { lo[k] = bb.min[k]; }
+                        if (bb.max[k] > hi[k]) { hi[k] = bb.max[k]; }
+                    }
+                }
+            }
+            return lo ? { min: lo, max: hi } : null;
+        }
+
+        var focusBBox = bboxOf.call(this, layer);
+        if (!focusBBox) { return; }
+
         function fitOne(vi, asp)
         {
             var cam = this.views[vi].camera;
-            cam.fit(layer.data.bbox, asp);
-            var t = this.tightFitDistance(vi, null, layer);
-            if (t > 0) { cam.distance = Math.max(t, 1e-3); }
+            cam.fit(focusBBox, asp);
+            if (!layer.isGroup)
+            {
+                var t = this.tightFitDistance(vi, null, layer);
+                if (t > 0) { cam.distance = Math.max(t, 1e-3); }
+            }
         }
 
         var self2 = this;
@@ -3634,9 +3762,10 @@
     };
 
     /* ---------------- 截图 ---------------- */
-    /* 生成 WebGL 画布快照，双窗分隔线在 DOM 栅格化层绘制。 */
-    App.prototype.grabImage = function ()
+    /* 生成 WebGL 画布快照；hideSplit 时把双窗空隙清成透明。 */
+    App.prototype.grabImage = function (opts)
     {
+        var hideSplit = !!(opts && opts.hideSplit);
         var src = this.canvas;
 
         if (this.settings.singleView || !this.views || this.views.length < 2)
@@ -3659,6 +3788,12 @@
 
         var g = out.getContext('2d');
         g.drawImage(src, 0, 0);
+
+        if (hideSplit)
+        {
+            g.clearRect(gx, 0, gw, src.height);
+            return out;
+        }
 
         // 取主题里定义的分隔线颜色，保持与界面一致
         var splitColor = 'rgba(88, 166, 255, .42)';
@@ -3731,7 +3866,7 @@
         if (after && dst.appendChild) { dst.appendChild(after); }
     }
 
-    function domRasterOverlay(area, done)
+    function domRasterOverlay(area, done, hideSplit)
     {
         var dpr = global.MV && global.MV.app ? (global.MV.app.dpr || 1) : 1;
         var ar = area.getBoundingClientRect();
@@ -3743,7 +3878,7 @@
         for (var i = 0; i < area.children.length; i++)
         {
             var child = area.children[i];
-            if (child.id === 'gl') { continue; }
+            if (child.id === 'gl' || (hideSplit && child.id === 'split-line')) { continue; }
             var clone = child.cloneNode(true);
             root.appendChild(clone);
             domRasterPrepare(child, clone);
@@ -3787,16 +3922,13 @@
         this.renderFrame();
         if (this.onAfterRender) { this.onAfterRender(); }
 
-        var src = this.grabImage();
+        // 截图固定隐藏分隔线，空隙保持透明
+        var hideSplit = true;
+        var src = this.grabImage({ hideSplit: hideSplit });
         var out = document.createElement('canvas');
         out.width = src.width;
         out.height = src.height;
         var g = out.getContext('2d');
-        var bg = this.settings.bg;
-        g.fillStyle = (bg && bg.length === 3)
-            ? 'rgb(' + Math.round(bg[0] * 255) + ',' + Math.round(bg[1] * 255) + ',' + Math.round(bg[2] * 255) + ')'
-            : '#0d111a';
-        g.fillRect(0, 0, out.width, out.height);
         g.drawImage(src, 0, 0);
 
         var finish = function ()
@@ -3813,7 +3945,7 @@
                 area.classList.remove('domraster-capture');
                 if (overlay) { g.drawImage(overlay, 0, 0, out.width, out.height); }
                 finish();
-            });
+            }, hideSplit);
         }
         catch (e)
         {
@@ -3995,22 +4127,13 @@
         this.renderFrame();
         if (this.onAfterRender) { this.onAfterRender(); }
 
-        var src = this.grabImage();
+        // 截图固定隐藏分隔线，空隙保持透明
+        var hideSplit = true;
+        var src = this.grabImage({ hideSplit: hideSplit });
         var out = document.createElement('canvas');
         out.width = src.width;
         out.height = src.height;
         var g = out.getContext('2d');
-        var bg = this.settings.bg;
-        if (bg && bg.length === 3)
-        {
-            g.fillStyle = 'rgb(' + Math.round(bg[0] * 255) + ',' +
-                Math.round(bg[1] * 255) + ',' + Math.round(bg[2] * 255) + ')';
-        }
-        else
-        {
-            g.fillStyle = '#0d111a';
-        }
-        g.fillRect(0, 0, out.width, out.height);
         g.drawImage(src, 0, 0);
 
         var finish = function ()
@@ -4049,7 +4172,7 @@
                 area.classList.remove('domraster-capture');
                 if (overlay) { g.drawImage(overlay, 0, 0, out.width, out.height); }
                 finish();
-            });
+            }, hideSplit);
         }
         catch (e)
         {

@@ -662,12 +662,88 @@
 
     var collapsed = { A: false, B: false, S: false };
 
-    /* 图层子项展开态：图像波段默认折叠，其它结果图层仍默认展开。 */
+    /* 图层子项展开态：派生层默认折叠，用户点箭头后记住选择。
+     * 包含图像单波段、网格顶点点云、3DGS 椭球中心点云；其它结果层仍默认展开。 */
     function layerKidsExpanded(layer)
     {
         if (layer.kidsExpanded !== undefined) { return !!layer.kidsExpanded; }
-        if (layer.data && layer.data.image) { layer.kidsExpanded = false; return false; }
+        if (layer.data && layer.data.image)
+        {
+            layer.kidsExpanded = false;
+            return false;
+        }
+        if (app && layer.kind === 'mesh')
+        {
+            /* 选中网格时会出现 vertices 占位行；它与真实顶点点云一样默认折叠。
+             * 裁剪结果等其它子层仍保持展开，避免误藏普通结果。 */
+            var hasVertices = false, hasOtherKids = false;
+            for (var mi = 0; mi < app.layers.length; mi++)
+            {
+                var mk = app.layers[mi];
+                if (mk.parentId !== layer.id || !mk.data) { continue; }
+                if (mk.data.format === 'vertices') { hasVertices = true; }
+                else { hasOtherKids = true; }
+            }
+            if (hasVertices || (layer.id === app.selectedId && !hasOtherKids))
+            {
+                layer.kidsExpanded = false;
+                return false;
+            }
+        }
+        if (app && layer.data && layer.data.splat)
+        {
+            for (var si = 0; si < app.layers.length; si++)
+            {
+                var sk = app.layers[si];
+                if (sk.parentId !== layer.id || !sk.data) { continue; }
+                var splatKid = sk.data.format === 'splat-centers' || sk.kind === 'points';
+                if (splatKid)
+                {
+                    layer.kidsExpanded = false;
+                    return false;
+                }
+            }
+        }
         return true;
+    }
+
+    function descendantsOf(layer)
+    {
+        var out = [];
+        if (!app || !layer) { return out; }
+        var stack = [layer.id], seen = {};
+        while (stack.length)
+        {
+            var pid = stack.pop();
+            if (seen[pid]) { continue; }
+            seen[pid] = 1;
+            for (var i = 0; i < app.layers.length; i++)
+            {
+                if (app.layers[i].parentId === pid)
+                {
+                    out.push(app.layers[i]);
+                    stack.push(app.layers[i].id);
+                }
+            }
+        }
+        return out;
+    }
+
+    function syncParentGroups(layer)
+    {
+        if (!app || !layer || !layer.parentId) { return; }
+        for (var i = 0; i < app.layers.length; i++)
+        {
+            var p = app.layers[i];
+            if (p.id !== layer.parentId) { continue; }
+            if (p.isGroup)
+            {
+                var kids = descendantsOf(p);
+                p.visible = kids.length ? kids.every(function (k) { return k.visible; }) : p.visible;
+                syncParentGroups(p);
+            }
+            break;
+        }
     }
 
     /* 树结构签名：图层集合 / 可见性 / 名称 / 颜色 / 父子关系 / 折叠 / 选中。
@@ -699,14 +775,31 @@
 
 
 
-    /* 场景树类型徽标：透明方形容器；网格为无向图，点云为点簇，
+    /* 场景树类型徽标：透明方形容器；分组为文件夹，网格为无向图，点云为点簇，
      * 3DGS 为 RGB 外层柔光 + 内层实心交错椭圆，图像为 3×3 栅格（波段按通道着色）。 */
     function layerKindTag(layer)
     {
         var d = layer.data || {};
         var color = layer.color || '#6b7078';
         var tag;
-        if (d.splat)
+        if (layer.isGroup)
+        {
+            tag = {
+                cls: 'group',
+                title: '图层分组',
+                svg: '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                    '<g fill="none" stroke="currentColor" stroke-width="1.5" ' +
+                    'stroke-linejoin="round" opacity=".9">' +
+                    '<path d="M3.5 6.5h6l2 2.2h9v9.8h-17z"/>' +
+                    '<path d="M3.5 6.5V5h6l2 2.2"/></g>' +
+                    '<g fill="currentColor" opacity=".75">' +
+                    '<rect x="6" y="12" width="3" height="2.5" rx=".5"/>' +
+                    '<rect x="10.5" y="12" width="3" height="2.5" rx=".5"/>' +
+                    '<rect x="15" y="12" width="3" height="2.5" rx=".5"/>' +
+                    '</g></svg>'
+            };
+        }
+        else if (d.splat)
         {
             tag = {
                 cls: 'gs',
@@ -802,6 +895,21 @@
         var lines = [];
 
         lines.push('名称：' + layer.name);
+        if (layer.isGroup)
+        {
+            var childN = 0;
+            if (app)
+            {
+                for (var gi = 0; gi < app.layers.length; gi++)
+                {
+                    if (app.layers[gi].parentId === layer.id) { childN++; }
+                }
+            }
+            lines.push('类型：图层分组');
+            lines.push('子图层：' + childN + ' 个');
+            lines.push('归属：' + slotLabel(layer.slot) + (layer.visible ? ' · 显示中' : ' · 已隐藏'));
+            return lines.join('\n');
+        }
         lines.push('类型：' + (d.format || (layer.kind === 'mesh' ? 'MESH' : 'POINTS')));
 
         if (layer.kind === 'mesh')
@@ -1239,6 +1347,13 @@
                 container = container || children;
                 var myKids = byParent[layer.id] || [];
                 var kidsExpanded = layerKidsExpanded(layer);
+                var vKids = myKids.filter(function (k)
+                {
+                    return k.data && k.data.format === 'vertices';
+                });
+                var hasGhost = layer.kind === 'mesh' && vKids.length === 0 &&
+                    layer.id === app.selectedId;
+                var hasChildUI = myKids.length > 0 || hasGhost;
                 var isMulti = app.selectedIds && app.selectedIds.size > 1 &&
                               app.selectedIds.has(layer.id);
                 var row = el('div', 'tree-item' +
@@ -1260,17 +1375,21 @@
                 chk2.addEventListener('dblclick', function (ev) { ev.stopPropagation(); });
                 chk2.addEventListener('change', function ()
                 {
-                    layer.visible = chk2.checked;
-                    if (chk2.checked)
+                    var affected = layer.isGroup
+                        ? [layer].concat(descendantsOf(layer)) : [layer];
+                    affected.forEach(function (one)
                     {
-                        layer.shownAt = Date.now();   // 记为“最新启用”，扩展优先用它
-
-                        // 显存可能已被回收（如裁剪应用后释放），重新勾选时补上传
-                        if (!layer.gpu && app.renderer && !layer._uploadFailed)
+                        one.visible = chk2.checked;
+                        if (!chk2.checked) { return; }
+                        one.shownAt = Date.now();   // 记为“最新启用”，扩展优先用它
+                        // 分组没有 GPU 数据；普通图层显存被回收时补上传
+                        if (!one.isGroup && !one.gpu && app.renderer && !one._uploadFailed)
                         {
-                            app.renderer.uploadLayer(layer);
+                            app.renderer.uploadLayer(one);
                         }
-                    }
+                    });
+                    if (layer.isGroup) { renderTree(); }
+                    else { syncParentGroups(layer); }
                     app.markDirty();
                 });
 
@@ -1296,10 +1415,14 @@
                     beginRename(row, layer);
                 });
 
-                // mesh 显示「面数 · 点数」，点云只显示点数
+                // 分组显示子层数；网格显示「面数 · 点数」，点云只显示点数
                 var vc = layer.data.vertCount;
                 var metaTxt;
-                if (layer.kind === 'mesh')
+                if (layer.isGroup)
+                {
+                    metaTxt = myKids.length + ' 图层';
+                }
+                else if (layer.kind === 'mesh')
                 {
                     metaTxt = formatCount(layer.data.count) + ' 面' +
                         (vc ? ' · ' + formatCount(vc) + ' 点' : '');
@@ -1324,7 +1447,7 @@
                 });
 
                 row.appendChild(chk2);
-                if (myKids.length)
+                if (hasChildUI)
                 {
                     var fold = el('span', 'caret', kidsExpanded ? '\u25BE' : '\u25B8');
                     fold.title = kidsExpanded ? '折叠子图层' : '展开子图层';
@@ -1364,16 +1487,12 @@
 
                 container.appendChild(row);
 
-                // 子图层容器：图像波段默认折叠，其它结果图层默认展开
-                var kidWrap = myKids.length
+                // 子图层容器：派生层与 vertices 占位行默认折叠
+                var kidWrap = hasChildUI
                     ? el('div', 'tree-kids' + (kidsExpanded ? '' : ' collapsed')) : null;
-                var vKids = myKids.filter(function (k)
-                {
-                    return k.data && k.data.format === 'vertices';
-                });
 
                 // 还没有顶点云：显示一个占位子行，点一下即创建
-                if (layer.kind === 'mesh' && vKids.length === 0 && layer.id === app.selectedId)
+                if (hasGhost)
                 {
                     var vrow = el('div', 'tree-item child ghost-child');
                     vrow.style.paddingLeft = (10 + (depth + 1) * 14) + 'px';
