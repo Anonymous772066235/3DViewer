@@ -333,7 +333,7 @@
 
         html += '<div class="keyhelp-g">模式内（进入裁剪 / 拾取后生效）</div>' +
             '<table class="keyhelp-t">' +
-            '<tr><td><kbd>Space</kbd></td><td>拾取取点</td></tr>' +
+            '<tr><td><kbd>Space</kbd></td><td>拾取：暂停 / 继续取点；裁剪：浏览 / 继续框选</td></tr>' +
             '<tr><td><kbd>Enter</kbd></td><td>闭合多边形选区</td></tr>' +
             '<tr><td><kbd>Ctrl+Z</kbd></td><td>撤销上一步追加</td></tr>' +
             '</table>';
@@ -388,6 +388,12 @@
         return false;
     }
 
+    function blurFocusedControl()
+    {
+        var ae = document.activeElement;
+        if (ae && ae.blur) { ae.blur(); }
+    }
+
     function onKeydown(e)
     {
         var combo = comboOf(e);
@@ -408,6 +414,32 @@
             visible('memdlg') || visible('errdlg') || visible('coldlg')) { return; }
         /* 只有正在打字的输入框让位；下拉/按钮/复选框都不拦快捷键。 */
         if (inEditable(e)) { return; }
+
+        /* 模式内空格：裁剪优先，其次拾取。
+         * 捕获阶段吃掉事件，避免空格同时触发焦点按钮 click 或裁剪模块的第二份监听。 */
+        if ((e.key === ' ' || e.code === 'Space') &&
+            !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey)
+        {
+            var algo = global.MV && global.MV.algo;
+            if (algo && algo.currentMode && algo.currentMode())
+            {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                if (algo.toggleSpaceBrowse) { algo.toggleSpaceBrowse(); }
+                blurFocusedControl();
+                return;
+            }
+
+            var aMode = app();
+            if (aMode && aMode.pickInfo)
+            {
+                e.preventDefault();
+                e.stopImmediatePropagation();
+                aMode.setPickSuspended(!aMode.pickSuspended);
+                blurFocusedControl();
+                return;
+            }
+        }
 
         for (var i = 0; i < KEYS.length; i++)
         {
@@ -596,6 +628,7 @@
         this.lastActiveView = -1;
         this.pickMode = false;
         this.pickInfo = false;
+        this.pickSuspended = false;  // 拾取模式内空格暂停取点，保留已有点
         this.pickPoints = [];
 
         this.settings = {
@@ -1838,7 +1871,7 @@
             gpu: null
         };
 
-        // 同一模型（同名同大小）在 A / B 两侧共享一份显示属性：改任一侧，另一侧同步
+        // 显式传入 key 的派生层沿用共享显示属性；普通导入使用唯一 key，避免同名文件撞色
         var k = key || ('data:' + (data.uid || ''));
         var props = this.propsByKey[k];
         if (!props)
@@ -1952,7 +1985,7 @@
     };
 
     /* 多选图层集合（Ctrl/Cmd 切换单项、Shift 同侧范围选）。selectedId 仍是"主选中"，
-     * 约 50 处依赖单选的 UI 逻辑不用改；批量操作（如导出到文件夹）读这个集合。 */
+     * 约 50 处依赖单选的 UI 逻辑不用改；批量操作（导出 / 移动 / 拷贝 / 删除）读这个集合。 */
     App.prototype.getSelectedLayers = function ()
     {
         /* 有代码直接写 selectedId（不经 selectLayer）时，多选集可能滞后；
@@ -1977,6 +2010,29 @@
             if (one) { out.push(one); }
         }
         return out;
+    };
+
+    /* 批量操作对象：传入 id 属于当前多选集合时取整个集合，否则只取该层。
+     * 右键菜单 / 行内按钮 / 快捷键都沿用同一规则，避免多选后只作用于主选中。 */
+    App.prototype.batchTargets = function (id, opts)
+    {
+        var one = this.layerById(id);
+        if (!one) { return []; }
+        if (opts && opts.excludeGroups && one.isGroup) { return []; }
+
+        if (this.selectedIds && this.selectedIds.size > 1 && this.selectedIds.has(id))
+        {
+            var out = [];
+            for (var i = 0; i < this.layers.length; i++)
+            {
+                var l = this.layers[i];
+                if (!this.selectedIds.has(l.id)) { continue; }
+                if (opts && opts.excludeGroups && l.isGroup) { continue; }
+                out.push(l);
+            }
+            return out;
+        }
+        return [one];
     };
 
     /* mode: 'toggle'(Ctrl/Cmd 切换单项) | 'range'(Shift 范围选) | 默认单选。
@@ -2185,15 +2241,43 @@
         global.MV.ui.refreshUI();
     };
 
+    /* 删除入口：目标属于多选集合时整批删除，分组在 removeLayerOne 里按“解散”处理 */
     App.prototype.removeLayer = function (id)
     {
-        // 分组只是树节点：解散后子图层回到原槽位根级，不随分组一起删除
-        var target = null;
-        for (var ti0 = 0; ti0 < this.layers.length; ti0++)
+        var roots = this.batchTargets(id);
+        if (!roots.length) { return; }
+        if (roots.length === 1)
         {
-            if (this.layers[ti0].id === id) { target = this.layers[ti0]; break; }
+            this.removeLayerOne(id, false);
+            return;
         }
-        if (target && target.isGroup)
+
+        var removedCount = 0;
+        for (var ri = 0; ri < roots.length; ri++)
+        {
+            removedCount += this.removeLayerOne(roots[ri].id, true);
+        }
+        if (!removedCount) { return; }
+        if (this.selectedIds)
+        {
+            this.selectedIds.clear();
+            if (this.selectedId !== null && this.selectedId !== undefined)
+            {
+                this.selectedIds.add(this.selectedId);
+            }
+        }
+        global.MV.ui.refreshUI();
+        this.markDirty();
+        global.MV.ui.setInfo('已移除选中的 ' + removedCount + ' 个图层');
+    };
+
+    /* 删除单个目标（含其后代）；quiet=true 时由批量入口统一刷新与提示 */
+    App.prototype.removeLayerOne = function (id, quiet)
+    {
+        // 分组只是树节点：解散后子图层回到原槽位根级，不随分组一起删除
+        var target = this.layerById(id);
+        if (!target) { return 0; }
+        if (target.isGroup)
         {
             var childCount = 0;
             for (var gi = 0; gi < this.layers.length; gi++)
@@ -2204,14 +2288,15 @@
                     childCount++;
                 }
             }
-            if (this.removeSingleLayer(id))
+            if (!this.removeSingleLayer(id)) { return 0; }
+            if (!quiet)
             {
                 global.MV.ui.refreshUI();
                 this.markDirty();
                 global.MV.ui.setInfo('已解散分组「' + target.name + '」；' +
                     childCount + ' 个子图层已保留');
             }
-            return;
+            return 1;
         }
 
         // 收集目标层及其所有后代（结果图层挂在源图层下面）
@@ -2233,15 +2318,14 @@
         {
             removedCount += this.removeSingleLayer(targets[ti]);
         }
-
-        if (removedCount === 0)
+        if (!removedCount) { return 0; }
+        if (!quiet)
         {
-            return;
+            global.MV.ui.refreshUI();
+            this.markDirty();
+            global.MV.ui.setInfo('已移除 ' + removedCount + ' 个图层');
         }
-
-        global.MV.ui.refreshUI();
-        this.markDirty();
-        global.MV.ui.setInfo('已移除 ' + removedCount + ' 个图层');
+        return removedCount;
     };
 
     /* 删除单个图层（不刷新界面），返回删除数量 */
@@ -2367,38 +2451,77 @@
         return '公共图层 (S)';
     }
 
-    /* 移动到另一侧（A <-> B）：只改归属，几何与显存不动；子图层跟随 */
+    /* 移动到另一侧（A <-> B）：只改归属，几何与显存不动；子图层跟随。
+     * 若传入 id 属于当前多选集合，整组一起移动。 */
     App.prototype.moveLayerToSlot = function (id, slot)
     {
-        var layer = this.layerById(id);
-        if (!layer || layer.slot === slot)
+        var layers = this.batchTargets(id);
+        if (!layers.length) { return; }
+
+        var moved = [];
+        for (var li = 0; li < layers.length; li++)
         {
-            return;
+            var layer = layers[li];
+            if (layer.slot === slot) { continue; }
+
+            var ids = [layer.id];
+            for (var t = 0; t < ids.length; t++)
+            {
+                for (var m = 0; m < this.layers.length; m++)
+                {
+                    if (this.layers[m].parentId === ids[t] && ids.indexOf(this.layers[m].id) < 0)
+                    {
+                        ids.push(this.layers[m].id);
+                    }
+                }
+            }
+            for (var i = 0; i < this.layers.length; i++)
+            {
+                if (ids.indexOf(this.layers[i].id) >= 0)
+                {
+                    this.layers[i].slot = slot;
+                }
+            }
+            moved.push(layer);
         }
 
-        for (var i = 0; i < this.layers.length; i++)
+        if (!moved.length) { return; }
+        global.MV.ui.refreshUI();
+        this.markDirty();
+        global.MV.ui.setInfo((moved.length > 1
+            ? '已移动选中的 ' + moved.length + ' 个图层到 '
+            : '已移动「' + moved[0].name + '」到 ') + slotLabelOf(slot));
+    };
+
+    /* 拷贝到另一侧：共享几何数据与显存（refs+1），显示属性为独立副本。
+     * 多选时逐层拷贝，并把新副本作为新的多选集合。 */
+    App.prototype.copyLayerToSlot = function (id, slot)
+    {
+        var srcs = this.batchTargets(id, { excludeGroups: true });
+        if (!srcs.length) { return; }
+
+        var copies = [];
+        for (var si = 0; si < srcs.length; si++)
         {
-            if (this.layers[i].parentId === id)
-            {
-                this.layers[i].slot = slot;
-            }
+            copies.push(this.copyLayerToSlotOne(srcs[si], slot));
         }
-        layer.slot = slot;
+        if (!copies.length) { return; }
+
+        if (!this.selectedIds) { this.selectedIds = new Set(); }
+        this.selectedIds.clear();
+        for (var ci = 0; ci < copies.length; ci++) { this.selectedIds.add(copies[ci].id); }
+        this.selectedId = copies[0].id;
+        this.selectLayerAnchor = copies[0].id;
 
         global.MV.ui.refreshUI();
         this.markDirty();
-        global.MV.ui.setInfo('已移动「' + layer.name + '」到 ' + slotLabelOf(slot));
+        global.MV.ui.setInfo((copies.length > 1
+            ? '已拷贝选中的 ' + copies.length + ' 个图层到 '
+            : '已拷贝「' + copies[0].name + '」到 ') + slotLabelOf(slot));
     };
 
-    /* 拷贝到另一侧：共享几何数据与显存（refs+1），显示属性为独立副本 */
-    App.prototype.copyLayerToSlot = function (id, slot)
+    App.prototype.copyLayerToSlotOne = function (src, slot)
     {
-        var src = this.layerById(id);
-        if (!src)
-        {
-            return;
-        }
-
         var copy = this.createLayer(src.name, slot, src.data,
             src.name + '|copy|' + Date.now() + '|' + Math.random());
         copy.parentId = null;
@@ -2428,11 +2551,7 @@
         }
 
         this.layers.push(copy);
-        this.selectedId = copy.id;
-
-        global.MV.ui.refreshUI();
-        this.markDirty();
-        global.MV.ui.setInfo('已拷贝「' + src.name + '」到 ' + slotLabelOf(slot));
+        return copy;
     };
 
     App.prototype.clearAll = function ()
@@ -3518,10 +3637,14 @@
 
         var baseName = file.name.replace(/\.[^.]+$/, '');
         var firstLayer = null;
+        /* 每次导入生成独立属性键：同名 / 同大小文件不再共用默认配色。
+         * 派生层（波段、顶点云、裁剪结果）仍通过自己的 key 共享或继承属性。 */
+        var importKey = file.name + '|' + file.size + '|' +
+            Date.now() + '|' + Math.random();
 
         for (var i = 0; i < slots.length; i++)
         {
-            var layer = self.createLayer(baseName, slots[i], data, file.name + '|' + file.size);
+            var layer = self.createLayer(baseName, slots[i], data, importKey + '|' + slots[i]);
             // 记住原始文件：供本地扩展上传原始字节
             layer.sourceFile = file;
             layer.sourceUrl = file.sourceUrl || '';   // 来源地址（?url= 载入时有值）
@@ -5068,7 +5191,7 @@
                 self._syncPickCursor();
                 self.pickTarget(d.sx, d.sy);
             }
-            else if (self.pickInfo && still && !self.suppressPick)
+            else if (self.pickInfo && !self.pickSuspended && still && !self.suppressPick)
             {
                 self.addPickPoint(d.sx, d.sy);
             }
@@ -5190,6 +5313,7 @@
         var startPt = null;
         var preview = null;       // { layer, seg, rem, planes } —— planes 记录每次追加的棱柱
         var pendingAppend = false; // 等待用户框选「第二块」
+        var spaceBrowse = false;   // 空格暂停裁剪输入，切到浏览视角
 
         function app()
         {
@@ -5312,6 +5436,7 @@
             }
             ensureOverlay();
             mode = m;
+            spaceBrowse = false;
             if (typeof clipSeq === 'number') { clipSeq++; }
 
             if (!m)
@@ -6461,17 +6586,51 @@
             say('已取消编辑');
         }
 
-        function onKey(ev)
+        /* 空格在裁剪模式内的双态语义：
+         *   绘制中（相机锁定）-> 释放到浏览，保留已算出的 preview / 选区；
+         *   浏览中（相机自由）-> 继续绘制 / 追加下一块选区。 */
+        function toggleSpaceBrowse()
         {
-            // 空格 = 继续选中：保留当前高亮，再框一块追加进去（与「继续裁剪」按钮一致）
-            // 裁剪模式下**一律**吃掉默认行为：否则空格会触发焦点所在按钮的 click
-            if ((ev.key === ' ' || ev.code === 'Space') && mode)
+            if (!mode) { return false; }
+
+            if (spaceBrowse)
             {
-                ev.preventDefault();
-                if (preview)
+                spaceBrowse = false;
+                if (hasPreview())
                 {
                     beginAppend();
                 }
+                else
+                {
+                    setOverlayInteractive(true);
+                    syncButtons();
+                    say(mode === 'poly' ? '继续多边形选点' : '继续框选');
+                }
+                return true;
+            }
+
+            /* 已有预览时本来就是浏览态，空格沿用旧语义“继续追加”。 */
+            if (hasPreview())
+            {
+                beginAppend();
+                return true;
+            }
+
+            spaceBrowse = true;
+            clearShape();
+            setOverlayInteractive(false);
+            syncButtons();
+            say('裁剪已暂停：可自由转视角，空格继续框选');
+            return true;
+        }
+
+        function onKey(ev)
+        {
+            // 兼容直接调用：全局快捷键已在捕获阶段优先分发 Space，这里保留裁剪兜底
+            if ((ev.key === ' ' || ev.code === 'Space') && mode)
+            {
+                ev.preventDefault();
+                toggleSpaceBrowse();
                 return true;
             }
 
@@ -7098,13 +7257,14 @@
          * 用户视角锁不参与：锁定后这些工具照常用，准星不能被锁掉。 */
         App.prototype._syncPickCursor = function ()
         {
-            this.setPickCursor(!!(this.pickInfo || this.pickMode ||
-                this.suppressPick || this.cameraLockSeg));
+            this.setPickCursor(!!((this.pickInfo && !this.pickSuspended) ||
+                this.pickMode || this.suppressPick || this.cameraLockSeg));
         };
 
         App.prototype.setPickInfo = function (on)
         {
             this.pickInfo = !!on;
+            this.pickSuspended = false;  // 每次进入 / 退出都回到活动取点态
             if (this.pickInfo)
             {
                 this.pickPoints = this.pickPoints || [];
@@ -7133,6 +7293,21 @@
         App.prototype.togglePickInfo = function ()
         {
             this.setPickInfo(!this.pickInfo);
+        };
+
+        /* 空格暂停拾取：只关掉“单击加点”，不清空 pickPoints，
+         * 视角照常旋转 / 缩放；再按空格继续取点。 */
+        App.prototype.setPickSuspended = function (on)
+        {
+            var next = !!on;
+            if (!this.pickInfo || this.pickSuspended === next) { return; }
+            this.pickSuspended = next;
+            this._syncPickCursor();
+            hooks.renderPickBar(this.pickPoints || [], this.pickInfo);
+            hooks.notify(next
+                ? '已暂停拾取：可自由转视角，空格继续取点（已拾取点保留）'
+                : '继续拾取：单击数据取点');
+            this.markDirty();
         };
 
         App.prototype.addPickPoint = function (clientX, clientY, hit0)
@@ -7201,6 +7376,7 @@
         global.MV.algo.mergeData = mergeData;
         global.MV.algo.cancelEdit = cancelEdit;
         global.MV.algo.onKey = onKey;
+        global.MV.algo.toggleSpaceBrowse = toggleSpaceBrowse;
         global.MV.algo.demoIfRequested = demoIfRequested;
 
         /* 裁剪改造：追加选区 / 撤销 / 状态查询 */

@@ -1082,14 +1082,17 @@
         ctxSep0.className = 'ctx-sep';
         menu.appendChild(ctxSep0);
 
+        var batchN = (app.selectedIds && app.selectedIds.size > 1 &&
+            app.selectedIds.has(layer.id)) ? app.selectedIds.size : 1;
         var targets = layer.slot === 'A' ? ['B'] : (layer.slot === 'B' ? ['A'] : ['A', 'B']);
         targets.forEach(function (slot)
         {
             var label = slot === 'A' ? '左侧 (A)' : '右侧 (B)';
-            ctxItem(menu, '移动到 ' + label, function ()
-            {
-                app.moveLayerToSlot(layer.id, slot);
-            });
+            ctxItem(menu, (batchN > 1 ? '移动选中的 ' + batchN + ' 个图层到 ' : '移动到 ') + label,
+                function ()
+                {
+                    app.moveLayerToSlot(layer.id, slot);
+                });
         });
 
         var sep = document.createElement('div');
@@ -1099,10 +1102,11 @@
         targets.forEach(function (slot)
         {
             var label = slot === 'A' ? '左侧 (A)' : '右侧 (B)';
-            ctxItem(menu, '拷贝到 ' + label, function ()
-            {
-                app.copyLayerToSlot(layer.id, slot);
-            });
+            ctxItem(menu, (batchN > 1 ? '拷贝选中的 ' + batchN + ' 个图层到 ' : '拷贝到 ') + label,
+                function ()
+                {
+                    app.copyLayerToSlot(layer.id, slot);
+                });
         });
 
         menu.classList.remove('hidden');
@@ -1473,6 +1477,7 @@
                     if (ev && ev.shiftKey) { mode = 'range'; }
                     else if (ev && (ev.ctrlKey || ev.metaKey)) { mode = 'toggle'; }
                     app.selectLayer(layer.id, mode);
+                    syncProcessingTarget(layer);
                 });
                 row.addEventListener('dblclick', function ()
                 {
@@ -2597,6 +2602,21 @@
 
         refreshXformTargetLabel();
         applyPreview();
+    }
+
+    /* 场景树点击智能化：把点击的可配准图层同步为数据对齐的目标图层。
+     * 分组 / 无顶点层不改目标，避免下拉落空；参考层仍由各自的互斥规则自动避让。 */
+    function syncProcessingTarget(layer)
+    {
+        if (!layer || layer.isGroup || !layer.data || !layer.data.positions ||
+            layer.data.positions.length < 9)
+        {
+            return;
+        }
+        var id = String(layer.id);
+        regFillSelects({ dst: id });
+        icpFillSelects({ dst: id });
+        refreshXformTargetLabel();
     }
 
     /* 判定 4×4 是否为刚体变换：3×3 部分正交、det = +1（无镜像）、末行为 0 0 0 1。
